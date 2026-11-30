@@ -2,3 +2,6 @@ fastapi
 uvicorn[standard]
 asyncpg
 python-dotenv
+numpy
+onnxruntime
+av

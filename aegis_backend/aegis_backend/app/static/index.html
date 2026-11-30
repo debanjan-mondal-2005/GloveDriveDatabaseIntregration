@@ -24,7 +24,7 @@
     <script src="https://accounts.google.com/gsi/client" async defer></script>
 
     <!-- Stylesheet -->
-    <link rel="stylesheet" href="/css/style.css?v=20">
+    <link rel="stylesheet" href="/css/style.css?v=23">
     <script>
         try {
             var _s = JSON.parse(localStorage.getItem('aegis_auth_session') || 'null');
@@ -384,6 +384,15 @@
                         <line x1="1" y1="14" x2="4" y2="14" />
                     </svg>
                     <span>Device Info</span>
+                </a>
+                <a href="#agent" class="nav-link" data-target="agent">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                        <line x1="12" y1="19" x2="12" y2="23" />
+                        <line x1="8" y1="23" x2="16" y2="23" />
+                    </svg>
+                    <span>Aegis Agent</span>
                 </a>
 
                 <!-- SYSTEM NODES (3 nodes: red before connect, green after connect) -->
@@ -929,6 +938,8 @@
                                 </div>
                                 <div class="camera-actions">
                                     <span id="cam-status-badge" class="status-badge badge-danger">STREAM UNAVAILABLE</span>
+                                    <button id="cam-res-btn" class="btn-mode-toggle" type="button"
+                                        title="Cycle camera resolution: HQVGA 240p / Fast 160p / QVGA 320p">Res: HQVGA 240p</button>
                                     <button id="cam-reconnect-btn" class="btn-mode-toggle" type="button">Reconnect</button>
                                     <button id="cam-fullscreen-btn" class="btn-mode-toggle" type="button"
                                         aria-label="Fullscreen camera">Fullscreen</button>
@@ -949,6 +960,7 @@
                                         via backend</div>
                                 </div>
                                 <img id="cam-feed" alt="ESP32-CAM live video stream">
+                                <canvas id="cam-overlay-canvas" class="cam-overlay-canvas" aria-hidden="true"></canvas>
                                 <div id="cam-reconnecting-overlay" class="cam-reconnecting-overlay hidden">
                                     <div class="cam-spinner"></div>
                                     <span class="text-xs font-mono text-cyan">RECONNECTING CAMERA…</span>
@@ -958,7 +970,10 @@
                             <div class="camera-footer">
                                 <span id="cam-info-text" class="text-xs font-mono text-muted">Camera: STREAM
                                     UNAVAILABLE</span>
-                                <span id="cam-fps-text" class="text-xs font-mono text-muted">FPS: --</span>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                                    <span id="cam-person-badge" class="status-badge badge-info">AI: STANDBY</span>
+                                    <span id="cam-fps-text" class="text-xs font-mono text-muted">FPS: --</span>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -1458,15 +1473,183 @@
                         </div>
                     </div>
                 </section>
+
+                <!-- ============================================================== -->
+                <!-- 6. AEGIS AI AGENT VIEW -->
+                <!-- ============================================================== -->
+                <section id="view-agent" class="view-section hidden">
+                    <div class="agent-layout-grid">
+                        <!-- Left: Conversational Companion Console -->
+                        <div class="card agent-chat-card">
+                            <div class="card-header agent-card-header">
+                                <div class="agent-title-group">
+                                    <span class="agent-avatar-pulse" aria-hidden="true">AI</span>
+                                    <div>
+                                        <h2 class="card-title">Aegis Companion</h2>
+                                        <span class="text-xs text-muted">Playful Female Voice Agent · Chained Drive · DB Q&amp;A</span>
+                                    </div>
+                                </div>
+                                <div class="agent-header-actions">
+                                    <span id="agent-brain-badge" class="status-badge badge-neutral font-mono">BRAIN: --</span>
+                                    <span id="agent-tts-badge" class="status-badge badge-neutral font-mono">VOICE: --</span>
+                                    <label class="agent-voice-toggle" title="Speak Aegis replies aloud">
+                                        <input id="agent-speak-toggle" type="checkbox" checked>
+                                        <span>Speak</span>
+                                    </label>
+                                    <button id="agent-clear-btn" class="btn-outline-sm" type="button">Clear</button>
+                                </div>
+                            </div>
+
+                            <div class="agent-quick-prompts" id="agent-quick-prompts">
+                                <button type="button" class="agent-chip" data-prompt="Which ESP is connected right now?">Which ESP connected?</button>
+                                <button type="button" class="agent-chip" data-prompt="What is the current distance to the obstacle?">Obstacle distance?</button>
+                                <button type="button" class="agent-chip" data-prompt="Move forward for 2 seconds then turn right for 2 seconds">Move forward then right</button>
+                                <button type="button" class="agent-chip" data-prompt="What was the temp at 10 am?">Temp at 10 AM (DB)</button>
+                                <button type="button" class="agent-chip" data-prompt="How many telemetry rows do we have in total?">Total DB rows</button>
+                                <button type="button" class="agent-chip" data-prompt="When was the latest safety alert and what did it say?">Latest DB alert</button>
+                                <button type="button" class="agent-chip" data-prompt="Give me a full status report">Status report</button>
+                            </div>
+
+                            <div id="agent-chat-log" class="agent-chat-log">
+                                <div class="agent-msg agent-msg-bot">
+                                    <div class="agent-msg-meta">
+                                        <span class="font-semibold text-cyan">AEGIS</span>
+                                        <span class="text-xs text-muted">READY</span>
+                                    </div>
+                                    <div class="agent-msg-body">
+                                        Hey driver! Ask me anything — chain moves in one go, check which ESP is awake, grill me on the database, or tune my speed and sonar with confirmation.
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div id="agent-confirm-banner" class="agent-confirm-banner hidden">
+                                <div class="agent-confirm-info">
+                                    <span class="status-badge badge-warning">CONFIRMATION REQUIRED</span>
+                                    <span id="agent-confirm-summary" class="text-sm text-primary">Apply pending rover settings?</span>
+                                </div>
+                                <div class="agent-confirm-btns">
+                                    <button id="agent-confirm-yes" class="btn-primary-sm" type="button">Confirm &amp; Apply</button>
+                                    <button id="agent-confirm-no" class="btn-danger-sm" type="button">Cancel</button>
+                                </div>
+                            </div>
+
+                            <form id="agent-chat-form" class="agent-input-bar">
+                                <button id="agent-mic-btn" class="btn-agent-mic" type="button" title="Speak with browser microphone">
+                                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                                        <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                                        <line x1="12" y1="19" x2="12" y2="23" />
+                                    </svg>
+                                </button>
+                                <input id="agent-chat-input" class="agent-text-input" type="text" autocomplete="off"
+                                    placeholder="Ask Aegis... e.g. 'move forward then right' or 'what was temp at 10 am?'">
+                                <button id="agent-send-btn" class="btn-primary-sm" type="submit">Send</button>
+                                <button id="agent-stop-btn" class="btn-estop-sm" type="button" title="Emergency stop motors &amp; abort sequence">STOP</button>
+                            </form>
+                        </div>
+
+                        <!-- Right: Feature Controls Column -->
+                        <div class="agent-side-stack">
+                            <!-- 1. Chained Drive Sequence Builder -->
+                            <div class="card agent-side-card">
+                                <div class="card-header">
+                                    <h3 class="card-title">Chained Drive Sequence</h3>
+                                    <span class="text-xs text-muted font-mono">MAX 5 STEPS</span>
+                                </div>
+                                <div class="card-body">
+                                    <div id="agent-seq-list" class="agent-seq-list"></div>
+                                    <div class="agent-seq-controls">
+                                        <button id="agent-seq-add" class="btn-outline-sm" type="button">+ Add Step</button>
+                                        <button id="agent-seq-run" class="btn-primary-sm" type="button">Run Sequence</button>
+                                        <button id="agent-seq-stop" class="btn-danger-sm" type="button">Abort</button>
+                                    </div>
+                                    <div id="agent-seq-feedback" class="agent-inline-feedback text-xs text-muted"></div>
+                                </div>
+                            </div>
+
+                            <!-- 2. Confirmed Rover Tuning -->
+                            <div class="card agent-side-card">
+                                <div class="card-header">
+                                    <h3 class="card-title">Confirmed Rover Tuning</h3>
+                                    <span class="status-badge badge-info">2-STEP GATE</span>
+                                </div>
+                                <div class="card-body">
+                                    <div class="agent-tune-grid">
+                                        <label class="agent-field">
+                                            <span class="text-xs text-muted">Motor Speed (%)</span>
+                                            <input id="agent-tune-speed" type="number" min="0" max="100" placeholder="0 - 100">
+                                        </label>
+                                        <label class="agent-field">
+                                            <span class="text-xs text-muted">Servo Angle (0-180°)</span>
+                                            <input id="agent-tune-servo" type="number" min="0" max="180" placeholder="0 - 180">
+                                        </label>
+                                        <label class="agent-field">
+                                            <span class="text-xs text-muted">Servo Sweep</span>
+                                            <select id="agent-tune-mode">
+                                                <option value="">Keep / Angle</option>
+                                                <option value="sweep">Auto Sweep</option>
+                                            </select>
+                                        </label>
+                                        <label class="agent-field">
+                                            <span class="text-xs text-muted">Stop Distance (cm)</span>
+                                            <input id="agent-tune-stopcm" type="number" min="5" max="100" placeholder="5 - 100">
+                                        </label>
+                                    </div>
+                                    <div class="agent-seq-controls" style="margin-top: 10px;">
+                                        <button id="agent-tune-stage" class="btn-primary-sm" type="button">Stage &amp; Confirm</button>
+                                        <button id="agent-tune-clear" class="btn-outline-sm" type="button">Clear</button>
+                                    </div>
+                                    <div id="agent-tune-feedback" class="agent-inline-feedback text-xs text-muted"></div>
+                                </div>
+                            </div>
+
+                            <!-- 3. Connected ESPs & Obstacle Snapshot -->
+                            <div class="card agent-side-card">
+                                <div class="card-header">
+                                    <h3 class="card-title">Live ESPs &amp; Sonar</h3>
+                                    <button id="agent-nodes-refresh" class="btn-outline-sm" type="button">Refresh</button>
+                                </div>
+                                <div class="card-body">
+                                    <div id="agent-nodes-grid" class="agent-nodes-grid"></div>
+                                    <div id="agent-sonar-summary" class="agent-sonar-line text-xs text-secondary font-mono">--</div>
+                                </div>
+                            </div>
+
+                            <!-- 4. Read-Only Database Explorer -->
+                            <div class="card agent-side-card">
+                                <div class="card-header">
+                                    <h3 class="card-title">Database Explorer</h3>
+                                    <span class="text-xs text-muted font-mono">READ-ONLY SQL</span>
+                                </div>
+                                <div class="card-body">
+                                    <div class="agent-db-presets">
+                                        <button type="button" class="agent-chip-sm" data-sql="SELECT COUNT(*) AS total_rows FROM telemetry_logs">Row Count</button>
+                                        <button type="button" class="agent-chip-sm" data-sql="SELECT created_at, temp_c, humidity_pct, gas_raw FROM telemetry_logs ORDER BY created_at DESC LIMIT 5">Latest 5 Telemetry</button>
+                                        <button type="button" class="agent-chip-sm" data-sql="SELECT created_at, severity, source, message FROM safety_alerts ORDER BY created_at DESC LIMIT 5">Latest 5 Alerts</button>
+                                        <button type="button" class="agent-chip-sm" data-sql="SELECT id, captured_at, device_id, fps, person_detected, confidence, image_size_bytes FROM vision_snapshots WHERE person_detected = TRUE ORDER BY captured_at DESC LIMIT 5">Person Snapshots</button>
+                                        <button type="button" class="agent-chip-sm" data-sql="SELECT node_id, status, ip, signal, updated_at FROM device_nodes ORDER BY node_id">ESP Nodes</button>
+                                    </div>
+                                    <div class="agent-db-query-row">
+                                        <input id="agent-db-sql" class="agent-text-input font-mono" type="text"
+                                            value="SELECT created_at, temp_c, humidity_pct, gas_raw FROM telemetry_logs ORDER BY created_at DESC LIMIT 5">
+                                        <button id="agent-db-run" class="btn-primary-sm" type="button">Run</button>
+                                    </div>
+                                    <div id="agent-db-meta" class="text-xs text-muted" style="margin-top:6px;"></div>
+                                    <div id="agent-db-results" class="agent-db-results table-responsive"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
             </main>
         </div>
     </div>
 
     <!-- Application JavaScript Modules -->
-    <script src="/js/api.js?v=20"></script>
+    <script src="/js/api.js?v=22"></script>
     <script src="/js/charts.js?v=20"></script>
-    <script src="/js/camera.js?v=20"></script>
-    <script src="/js/app.js?v=20"></script>
+    <script src="/js/camera.js?v=23"></script>
+    <script src="/js/app.js?v=22"></script>
 </body>
 
 </html>

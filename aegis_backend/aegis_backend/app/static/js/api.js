@@ -344,6 +344,75 @@ const API = (() => {
         });
     }
 
+    async function agentInfo() {
+        return fetchJSON('/api/voice/agent/info');
+    }
+
+    async function agentChat(text) {
+        return fetchJSON('/api/voice/agent/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text }),
+        });
+    }
+
+    async function agentReset() {
+        return fetchJSON('/api/voice/agent/reset', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+        });
+    }
+
+    async function voiceStatus(topic = 'all') {
+        return fetchJSON(`/api/voice/status?topic=${encodeURIComponent(topic)}`);
+    }
+
+    async function voiceDriveSequence(steps) {
+        return fetchJSON('/api/voice/drive_sequence', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ steps }),
+        });
+    }
+
+    async function voiceStop() {
+        return fetchJSON('/api/voice/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+        });
+    }
+
+    async function voiceSettings(payload) {
+        return fetchJSON('/api/voice/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+    }
+
+    async function voiceDbQuery(sql) {
+        return fetchJSON('/api/voice/db/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sql }),
+        });
+    }
+
+    async function voiceTtsAudio(text) {
+        const res = await fetch(`${_baseUrl}/api/voice/tts`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ text }),
+        });
+        if (!res.ok) {
+            return null;
+        }
+        return await res.blob();
+    }
+
     window.addEventListener('beforeunload', () => disconnect());
 
     return {
@@ -374,5 +443,14 @@ const API = (() => {
         disconnect,
         isConnected,
         sendCommand,
+        agentInfo,
+        agentChat,
+        agentReset,
+        voiceStatus,
+        voiceDriveSequence,
+        voiceStop,
+        voiceSettings,
+        voiceDbQuery,
+        voiceTtsAudio,
     };
 })();

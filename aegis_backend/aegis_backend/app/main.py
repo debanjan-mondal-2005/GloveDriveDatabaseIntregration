@@ -2,7 +2,7 @@
 ESPs  -> ws://<laptop>:8000/ws/<main|glove|cam>      (same JSON protocol as before)
 Browser-> http://localhost:8000  (dashboard)  +  ws://localhost:8000/ws/dashboard
 Data   -> Supabase tables telemetry_logs, safety_alerts, device_nodes, vision_snapshots (batched, retried)."""
-import asyncio, contextlib, hashlib, hmac, html, json, os, re, secrets, sqlite3, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+import asyncio, contextlib, hashlib, hmac, html, json, math, os, re, secrets, sqlite3, struct, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +15,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .person_detector import PersonDetector
+
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / "config" / ".env", override=True)
 E = os.getenv
@@ -22,6 +24,7 @@ START_TIME = time.time()
 DB_URL = E("DATABASE_URL", "")
 UNIT = E("UNIT_ID", "GLOVEDRIVE-ESP32-01")
 CAMERA_STREAM_URL = E("CAMERA_STREAM_URL", "")
+CAM_RGB565_ENDIAN = E("CAM_RGB565_ENDIAN", "auto").strip().lower()
 GOOGLE_CLIENT_ID = E("GOOGLE_CLIENT_ID", "").strip()
 GOOGLE_GEOLOCATION_API_KEY = (
     E("GOOGLE_GEOLOCATION_API_KEY", "").strip()
@@ -39,18 +42,58 @@ GAS_WARN, GAS_DANGER = int(E("GAS_WARN_RAW", 1500)), int(E("GAS_DANGER_RAW", 250
 RSSI_MIN, SILENT_S = int(E("RSSI_MIN_DBM", -80)), float(E("SILENT_AFTER_S", 3))
 LOG_S, CAM_S = float(E("DB_LOG_INTERVAL_S", 1)), float(E("CAM_POLL_INTERVAL_S", 1))
 COOLDOWN_S = float(E("ALERT_COOLDOWN_S", 30))
+DEFAULT_DRIVE_S = float(E("DEFAULT_DRIVE_S", 2))
+MAX_DRIVE_FWD_S = float(E("MAX_DRIVE_S", E("MAX_DRIVE_FWD_S", 10)))
+MAX_DRIVE_REV_S = min(float(E("MAX_DRIVE_REV_S", 3)), MAX_DRIVE_FWD_S)
+MAX_DRIVE_TURN_S = min(float(E("MAX_DRIVE_TURN_S", 3)), MAX_DRIVE_FWD_S)
+VOICE_RATE_LIMIT_S = float(E("VOICE_RATE_LIMIT_S", 1.5))
+VOICE_STATUS_STALE_S = float(E("VOICE_STATUS_STALE_S", 5.0))
+VOICE_MAX_SEQ_STEPS = 5
+VOICE_SEQ_STEP_GAP_S = float(E("VOICE_SEQ_STEP_GAP_S", 0.2))
+VOICE_GAS_WARN_RAW = 1500
+VOICE_GAS_DANGER_RAW = 2500
+VOICE_SECRET = E("VOICE_SECRET", "").strip()
+PERSON_CONF_THRESH = float(E("PERSON_CONF_THRESH", 0.45))
+PERSON_DETECT_INTERVAL_S = float(E("PERSON_DETECT_INTERVAL_S", 0.12))
+PERSON_SYNC_INTERVAL_S = float(E("PERSON_SYNC_INTERVAL_S", 2.0))
+VISION_IDLE_LOG_INTERVAL_S = float(E("VISION_IDLE_LOG_INTERVAL_S", 10.0))
+VISION_STALE_S = float(E("VISION_STALE_S", 3.0))
 NODES = {"glove": ("ESP32 Glove", "ESP-NOW + WS"), "main": ("ESP32 Car", "WebSocket"),
          "cam": ("ESP32-CAM Vision", "HTTP + WS")}
 DIRS = {"F": "FORWARD", "B": "REVERSE", "L": "STEER_L", "R": "STEER_R", "S": "IDLE"}
 TABLES = {"telemetry_logs", "safety_alerts", "vision_snapshots"}
 
-devs = {k: dict(ws=None, ip=None, last=0.0, seq=None, lost=0, rssi=None, rtt=None, data={},
+devs = {k: dict(ws=None, ip=None, last=0.0, data_t=0.0, seq=None, lost=0, rssi=None, rtt=None, data={},
                 arr=deque(maxlen=200), conns=0, pings={}, n=0) for k in NODES}
 hist = deque(maxlen=600)          # in-memory points for the analytics charts
 alerts = deque(maxlen=60)
 pending = deque(maxlen=20000)     # (table, row) waiting for Supabase
 db = {"pool": None, "ok": False, "records": 0, "schema_ready": False}
-cool, state = {}, {"estop": False, "prev": (60, 60), "jpg": None, "jpg_t": 0, "alert_seq": 0}
+cool, state = {}, {"estop": False, "prev": (60, 60), "jpg": None, "jpg_t": 0, "cam_t": 0, "alert_seq": 0}
+vision_state = {
+    "person_detected": False,
+    "person_count": 0,
+    "confidence": 0.0,
+    "detections": [],
+    "updated_at": 0.0,
+    "inference_ms": 0.0,
+    "model_loaded": False,
+    "model_name": "yolov8n-pose.onnx",
+    "last_sync_at": 0.0,
+    "last_clear_sync_at": 0.0,
+    "last_db_committed_at": 0.0,
+    "events_synced": 0,
+    "db_synced_count": 0,
+    "error": None,
+}
+vision_events = deque(maxlen=30)
+person_detector = PersonDetector(conf_thresh=PERSON_CONF_THRESH)
+_cam_waiters: set[asyncio.Event] = set()
+_vision_wake: asyncio.Event | None = None
+_vision_wake_loop: asyncio.AbstractEventLoop | None = None
+_db_wake: asyncio.Event | None = None
+_db_wake_loop: asyncio.AbstractEventLoop | None = None
+voice_state = {"last_drive_t": 0.0, "drive_id": 0, "seq_id": 0, "seq_task": None}
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
 location_state = {
     "lat": None,
@@ -101,15 +144,66 @@ def rate(d):
     return round(sum(1 for t in d["arr"] if now - t <= 5) / 5, 1)
 
 
-def alert(key, severity, source, message, command=None, hz=None):
-    if time.time() - cool.get(key, 0) < COOLDOWN_S: return
-    cool[key] = time.time()
+def _signal_loop_event(ev: asyncio.Event | None, ev_loop: asyncio.AbstractEventLoop | None) -> None:
+    if ev is None:
+        return
+    try:
+        cur = asyncio.get_running_loop()
+    except RuntimeError:
+        cur = None
+    if ev_loop is not None and not ev_loop.is_closed():
+        if cur is ev_loop:
+            ev.set()
+        else:
+            with contextlib.suppress(RuntimeError):
+                ev_loop.call_soon_threadsafe(ev.set)
+    elif cur is not None:
+        with contextlib.suppress(RuntimeError):
+            ev.set()
+
+
+def _wake_db_writer() -> None:
+    _signal_loop_event(_db_wake, _db_wake_loop)
+
+
+def _is_person_detected_now(now: float | None = None) -> bool:
+    now_t = time.time() if now is None else float(now)
+    upd = float(vision_state.get("updated_at") or 0.0)
+    return bool(vision_state.get("person_detected") and upd > 0.0 and (now_t - upd) <= VISION_STALE_S)
+
+
+def _public_vision_state(now: float | None = None) -> dict:
+    now_t = time.time() if now is None else float(now)
+    upd = float(vision_state.get("updated_at") or 0.0)
+    fresh = upd > 0.0 and (now_t - upd) <= VISION_STALE_S
+    return {
+        "person_detected": bool(vision_state.get("person_detected")) if fresh else False,
+        "person_count": int(vision_state.get("person_count") or 0) if fresh else 0,
+        "confidence": round(float(vision_state.get("confidence") or 0.0), 4) if fresh else 0.0,
+        "detections": list(vision_state.get("detections") or []) if fresh else [],
+        "inference_ms": round(float(vision_state.get("inference_ms") or 0.0), 2),
+        "model_loaded": bool(vision_state.get("model_loaded")),
+        "model_name": str(vision_state.get("model_name") or "yolov8n-pose.onnx"),
+        "updated_at": upd,
+        "last_sync_at": float(vision_state.get("last_sync_at") or 0.0),
+        "last_db_committed_at": float(vision_state.get("last_db_committed_at") or 0.0),
+        "events_synced": int(vision_state.get("events_synced") or 0),
+        "db_synced_count": int(vision_state.get("db_synced_count") or 0),
+        "error": vision_state.get("error"),
+    }
+
+
+def alert(key, severity, source, message, command=None, hz=None, cooldown: bool = True):
+    if cooldown and time.time() - cool.get(key, 0) < COOLDOWN_S: return
+    if cooldown:
+        cool[key] = time.time()
     state["alert_seq"] += 1
     row = dict(device_id=UNIT, source=source, severity=severity, message=message, command=command,
                hazard_score=hz, emergency_stop=state["estop"])
     now_t = time.time()
     alerts.appendleft({**row, "id": state["alert_seq"], "acked": False, "t": now_t})
     pending.append(("safety_alerts", row))
+    _wake_db_writer()
     if active_session is not None:
         s_alerts = active_session["summary"].setdefault("alerts", [])
         if len(s_alerts) < 60:
@@ -127,8 +221,9 @@ def hazard():
 
 def telemetry():
     m, g = devs["main"]["data"], devs["glove"]["data"]
+    lock = "HUB_ESTOP" if state["estop"] else ("VOICE_DRIVE" if m.get("drive_active") else "GLOVE_ESPNOW")
     return dict(device_id=UNIT, mode="LIVE", command=DIRS.get(g.get("command", "S"), "IDLE"),
-                control_lock="HUB_ESTOP" if state["estop"] else "GLOVE_ESPNOW",
+                control_lock=lock,
                 direction=DIRS.get(m.get("dir", "S"), "IDLE"),
                 speed_a=int(m.get("speedA", 0)),          # motor-A PWM 0-100%
                 speed_b=int(m.get("speedB", 0)),          # motor-B PWM 0-100%
@@ -137,7 +232,7 @@ def telemetry():
                 front_dist_cm=min(int(m.get("distance_cm", 999)), 999),
                 temp_c=float(m.get("temp_c") or 0), humidity_pct=float(m.get("hum_pct") or 0),
                 gas_raw=int(m.get("gas_raw", 0)), rssi_dbm=int(devs["main"]["rssi"] or 0),
-                hazard_score=hazard(), person_detected=False, emergency_stop=state["estop"])
+                hazard_score=hazard(), person_detected=_is_person_detected_now(), emergency_stop=state["estop"])
 
 
 # ---------------- persistent vehicle session tracking ----------------
@@ -1124,7 +1219,9 @@ def on_message(name, text):
         d["seq"] = s
     d["arr"].append(now)
     d["rssi"] = msg.get("rssi", d["rssi"])
-    if isinstance(msg.get("data"), dict): d["data"] = msg["data"]
+    if isinstance(msg.get("data"), dict):
+        d["data"] = msg["data"]
+        d["data_t"] = now
     if name == "main":
         m = d["data"]
         if m.get("gas_state") == "DANGER": alert("gas", "CRITICAL", "GAS", f"Gas DANGER (raw {m.get('gas_raw')})", hz=hazard())
@@ -1150,21 +1247,31 @@ async def ws_endpoint(ws: WebSocket, name: str):
         return await dashboard(ws, tok)
     if name not in devs: return await ws.close()
     d = devs[name]
-    d.update(ws=ws, ip=ws.client.host if ws.client else None, last=time.time(), seq=None)
+    old_ws = d.get("ws")
+    if old_ws is not None and old_ws is not ws:
+        with contextlib.suppress(Exception):
+            await old_ws.close(code=1000)
+    d.update(ws=ws, ip=ws.client.host if ws.client else None, last=time.time(), data_t=0.0, seq=None)
     d["conns"] += 1
     if name == "main":
         _start_session(time.time(), "ESP32 Car Connected")
 
     async def pinger():
         try:
-            while True:
+            while d["ws"] is ws:
                 await asyncio.sleep(2)
+                if d["ws"] is not ws:
+                    break
                 d["n"] += 1; d["pings"][d["n"]] = time.perf_counter()
                 await ws.send_text(json.dumps({"cmd": "ping", "n": d["n"]}))
         except Exception: pass
     task = asyncio.create_task(pinger())
     try:
-        while True: on_message(name, await ws.receive_text())
+        while d["ws"] is ws:
+            msg = await ws.receive_text()
+            if d["ws"] is not ws:
+                break
+            on_message(name, msg)
     except Exception: pass
     finally:
         task.cancel()
@@ -1184,10 +1291,18 @@ async def run_cmd(msg):
     c = msg.get("cmd")
     if c == "servo": await send("main", {"cmd": "servo", **{k: msg[k] for k in ("angle", "mode") if k in msg}})
     elif c == "config": await send("main", {"cmd": "config", **{k: msg[k] for k in ("speedA", "speedB", "stop_cm") if k in msg}})
+    elif c == "cam_res":
+        res = str(msg.get("res") or "hqvga").strip().lower()
+        if res not in ("hqvga", "qqvga", "qvga"):
+            raise HTTPException(400, "invalid cam_res")
+        await send("cam", {"cmd": "cam_res", "res": res})
     elif c == "estop":
         m = devs["main"]["data"]
         if msg.get("on", True) and not state["estop"]:
+            _cancel_voice_sequence()
             state.update(estop=True, prev=(m.get("speedA", 60) or 60, m.get("speedB", 60) or 60))
+            with contextlib.suppress(HTTPException):
+                await send("main", {"cmd": "drive", "dir": "S", "ms": 0, "id": 0})
             await send("main", {"cmd": "config", "speedA": 0, "speedB": 0})
             alert("estop", "CRITICAL", "E-STOP", "Emergency stop engaged (motor speed set to 0)", command="ESTOP")
         elif not msg.get("on", True) and state["estop"]:
@@ -1201,11 +1316,12 @@ def snapshot():
     return dict(t=time.time(), estop=state["estop"],
                 db=dict(ok=db["ok"], queue=len(pending), records=db["records"], hist_count=len(hist)),
                 tel=telemetry(),
+                vision=_public_vision_state(),
                 location=_public_location(),
                 nodes=[dict(id=k, title=NODES[k][0], proto=NODES[k][1], ip=d["ip"], status=status(d), rate=rate(d),
                             rtt=d["rtt"], rssi=d["rssi"], lost=d["lost"], conns=d["conns"], data=d["data"])
                        for k, d in devs.items()],
-                alerts=[{**a} for a in list(alerts)[:30]], cam=bool(state["jpg"]))
+                alerts=[{**a} for a in list(alerts)[:30]], cam=bool(state["jpg"]), cam_t=state.get("cam_t", 0))
 
 
 async def dashboard(ws, tok: str | None = None):
@@ -1440,6 +1556,1286 @@ async def api_auth_logout(request: Request):
 @app.post("/api/command")
 async def api_command(c: Cmd, _auth: dict = Depends(require_auth)):
     await run_cmd(c.payload); return {"sent": True}
+
+
+class VoiceDriveReq(BaseModel):
+    dir: str
+    seconds: float | None = None
+
+
+class VoiceDriveStepReq(BaseModel):
+    dir: str
+    seconds: float | None = None
+
+
+class VoiceDriveSeqReq(BaseModel):
+    steps: list[VoiceDriveStepReq]
+
+
+class VoiceSettingsReq(BaseModel):
+    speed: float | None = None
+    speed_a: float | None = None
+    speed_b: float | None = None
+    servo_angle: float | None = None
+    servo_mode: str | None = None
+    stop_cm: float | None = None
+    confirmed: bool = False
+
+
+_VOICE_DIR_ALIASES = {
+    "F": "F", "FORWARD": "F", "FWD": "F",
+    "B": "B", "BACKWARD": "B", "REVERSE": "B", "BACK": "B",
+    "L": "L", "LEFT": "L", "STEER_L": "L",
+    "R": "R", "RIGHT": "R", "STEER_R": "R",
+    "S": "S", "STOP": "S", "HALT": "S",
+}
+_VOICE_DIR_PHRASES = {
+    "F": "moving forward",
+    "B": "moving backward",
+    "L": "turning left",
+    "R": "turning right",
+}
+
+
+async def _check_voice_caller(request: Request):
+    """Authorize local voice agent via X-Voice-Token, active user session, or loopback if unconfigured."""
+    tok = request.headers.get("X-Voice-Token", "").strip()
+    if VOICE_SECRET:
+        if tok and hmac.compare_digest(tok, VOICE_SECRET):
+            return
+    elif request.client and request.client.host in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return
+
+    user_tok = _extract_token(request)
+    if user_tok and await _validate_session_token(user_tok):
+        return
+    raise HTTPException(403, "Invalid or missing voice token")
+
+
+def _cancel_voice_sequence() -> None:
+    """Cancel any in-flight multi-step voice drive sequence immediately."""
+    voice_state["seq_id"] += 1
+    task = voice_state.get("seq_task")
+    if task is not None and not task.done():
+        task.cancel()
+    voice_state["seq_task"] = None
+
+
+def clamp_voice_seconds(dir_code: str, seconds: float | None) -> tuple[float, bool]:
+    """Apply DEFAULT_DRIVE_S when omitted and enforce directional MAX_DRIVE_S bounds."""
+    if dir_code == "S":
+        return 0.0, False
+    req_s = DEFAULT_DRIVE_S if seconds is None else float(seconds)
+    limits = {
+        "F": max(0.2, MAX_DRIVE_FWD_S),
+        "B": max(0.2, MAX_DRIVE_REV_S),
+        "L": max(0.2, MAX_DRIVE_TURN_S),
+        "R": max(0.2, MAX_DRIVE_TURN_S),
+    }
+    max_s = limits[dir_code]
+    clamped = round(min(req_s, max_s), 2)
+    return clamped, (req_s > max_s)
+
+
+def validate_voice_drive(
+    dir_code: str,
+    seconds: float | None = None,
+    now: float | None = None,
+    *,
+    check_rate_limit: bool = True,
+) -> dict:
+    """Pure deterministic safety validator for voice drive requests."""
+    d = _VOICE_DIR_ALIASES.get((dir_code or "").strip().upper(), "")
+    if d not in ("F", "B", "L", "R", "S"):
+        return {
+            "ok": False, "reason": "invalid_dir", "dir": "", "seconds": 0.0, "clamped": False,
+            "spoken_reply": "I didn't understand which direction to move.",
+        }
+
+    if d == "S":
+        return {
+            "ok": True, "reason": "stopped", "dir": "S", "seconds": 0.0, "clamped": False,
+            "spoken_reply": "Stopped.",
+        }
+
+    if seconds is not None:
+        try:
+            sec_val = float(seconds)
+        except (TypeError, ValueError):
+            sec_val = -1.0
+        if not math.isfinite(sec_val) or sec_val <= 0:
+            return {
+                "ok": False, "reason": "invalid_duration", "dir": d, "seconds": 0.0, "clamped": False,
+                "spoken_reply": "Please give me a positive duration in seconds.",
+            }
+
+    main_node = devs["main"]
+    if status(main_node) != "ONLINE":
+        return {
+            "ok": False, "reason": "car_offline", "dir": d, "seconds": 0.0, "clamped": False,
+            "spoken_reply": "The rover isn't connected right now, so I can't drive.",
+        }
+
+    if state["estop"]:
+        return {
+            "ok": False, "reason": "estop", "dir": d, "seconds": 0.0, "clamped": False,
+            "spoken_reply": "Emergency stop is active. Please release E-stop first.",
+        }
+
+    main_data = main_node.get("data") or {}
+    glove_node = devs["glove"]
+    glove_online = status(glove_node) == "ONLINE"
+    glove_cmd = str((glove_node.get("data") or {}).get("command") or "S").upper()
+    main_dir = str(main_data.get("dir") or "S").upper()
+    if (glove_online and glove_cmd != "S") or (bool(main_data.get("glove_link")) and main_dir != "S" and not bool(main_data.get("drive_active"))):
+        return {
+            "ok": False, "reason": "glove_active", "dir": d, "seconds": 0.0, "clamped": False,
+            "spoken_reply": "The glove controller is active right now, so hand control takes priority.",
+        }
+
+    spd_a = main_data.get("speedA")
+    spd_b = main_data.get("speedB")
+    if spd_a is None or spd_b is None or int(spd_a) <= 0 or int(spd_b) <= 0:
+        return {
+            "ok": False, "reason": "speed_zero", "dir": d, "seconds": 0.0, "clamped": False,
+            "spoken_reply": "My motor speed is set to zero. Please increase motor speed first.",
+        }
+
+    if d == "F":
+        dist = main_data.get("distance_cm")
+        stop_cm = int(main_data.get("stop_cm") if main_data.get("stop_cm") is not None else 20)
+        if dist is None:
+            return {
+                "ok": False, "reason": "blocked", "dir": d, "seconds": 0.0, "clamped": False,
+                "spoken_reply": "I can't go forward because my front ultrasonic sensor isn't responding.",
+            }
+        dist_i = int(dist)
+        if bool(main_data.get("blocked")) or dist_i <= stop_cm:
+            return {
+                "ok": False, "reason": "blocked", "dir": d, "seconds": 0.0, "clamped": False,
+                "spoken_reply": f"I can't go forward, something is {dist_i} centimeters in front of me.",
+            }
+
+    if check_rate_limit:
+        now_t = time.time() if now is None else float(now)
+        if now_t - voice_state["last_drive_t"] < VOICE_RATE_LIMIT_S:
+            return {
+                "ok": False, "reason": "rate_limit", "dir": d, "seconds": 0.0, "clamped": False,
+                "spoken_reply": "Hold on just a moment before the next drive command.",
+            }
+
+    clamped_s, was_clamped = clamp_voice_seconds(d, seconds)
+    sec_str = f"{clamped_s:g}"
+    unit = "second" if clamped_s == 1 else "seconds"
+    phrase = _VOICE_DIR_PHRASES[d]
+    if was_clamped:
+        spoken = f"Okay, {phrase} for {sec_str} {unit}, which is my safety limit."
+    else:
+        spoken = f"Okay, {phrase} for {sec_str} {unit}."
+
+    return {
+        "ok": True,
+        "reason": "ok",
+        "dir": d,
+        "seconds": clamped_s,
+        "clamped": was_clamped,
+        "spoken_reply": spoken,
+    }
+
+
+def _join_english_list(items: list[str]) -> str:
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + f", and {items[-1]}"
+
+
+def validate_voice_sequence(steps: list[dict], now: float | None = None) -> dict:
+    """Validate and clamp a multi-step chained drive sequence upfront."""
+    if not steps:
+        return {
+            "ok": False,
+            "reason": "invalid_sequence",
+            "steps": [],
+            "spoken_reply": "Please tell me the directions you want me to follow.",
+        }
+    if len(steps) > VOICE_MAX_SEQ_STEPS:
+        return {
+            "ok": False,
+            "reason": "too_many_steps",
+            "steps": [],
+            "spoken_reply": f"I can chain at most {VOICE_MAX_SEQ_STEPS} movements in one sequence.",
+        }
+
+    # First check step 0 against full rover state & rate limit
+    first_raw = steps[0] or {}
+    first_res = validate_voice_drive(
+        str(first_raw.get("dir") or ""),
+        first_raw.get("seconds"),
+        now=now,
+        check_rate_limit=True,
+    )
+    if not first_res["ok"]:
+        return {
+            "ok": False,
+            "reason": first_res["reason"],
+            "steps": [],
+            "spoken_reply": first_res["spoken_reply"],
+        }
+
+    validated: list[dict] = [
+        {
+            "dir": first_res["dir"],
+            "seconds": first_res["seconds"],
+            "ms": int(round(first_res["seconds"] * 1000)),
+            "clamped": first_res["clamped"],
+        }
+    ]
+    for raw_step in steps[1:]:
+        step = raw_step or {}
+        d = _VOICE_DIR_ALIASES.get(str(step.get("dir") or "").strip().upper(), "")
+        if d not in ("F", "B", "L", "R", "S"):
+            return {
+                "ok": False,
+                "reason": "invalid_dir",
+                "steps": [],
+                "spoken_reply": "I didn't understand one of the directions in that sequence.",
+            }
+        if d == "S":
+            validated.append({"dir": "S", "seconds": 0.0, "ms": 0, "clamped": False})
+            continue
+        sec_in = step.get("seconds")
+        if sec_in is not None:
+            try:
+                sec_val = float(sec_in)
+            except (TypeError, ValueError):
+                sec_val = -1.0
+            if not math.isfinite(sec_val) or sec_val <= 0:
+                return {
+                    "ok": False,
+                    "reason": "invalid_duration",
+                    "steps": [],
+                    "spoken_reply": "Please give a positive duration in seconds for every step.",
+                }
+        clamped_s, was_clamped = clamp_voice_seconds(d, sec_in)
+        validated.append(
+            {
+                "dir": d,
+                "seconds": clamped_s,
+                "ms": int(round(clamped_s * 1000)),
+                "clamped": was_clamped,
+            }
+        )
+
+    step_phrases = []
+    for item in validated:
+        if item["dir"] == "S":
+            step_phrases.append("stopping")
+        else:
+            unit = "second" if item["seconds"] == 1 else "seconds"
+            suffix = " (safety limit)" if item["clamped"] else ""
+            step_phrases.append(f"{_VOICE_DIR_PHRASES[item['dir']]} for {item['seconds']:g} {unit}{suffix}")
+
+    if len(step_phrases) == 1:
+        spoken = f"Okay, {step_phrases[0]}."
+    else:
+        spoken = "Okay, " + ", then ".join(step_phrases) + "."
+
+    return {
+        "ok": True,
+        "reason": "ok",
+        "steps": validated,
+        "spoken_reply": spoken,
+    }
+
+
+def _parse_bounded_int(raw, label: str, lo: int, hi: int, unit: str) -> tuple[int | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool):
+        return None, f"{label} must be a whole number between {lo} and {hi} {unit}."
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None, f"{label} must be between {lo} and {hi} {unit}."
+    if not math.isfinite(num) or abs(num - round(num)) > 1e-6:
+        return None, f"{label} must be a whole number between {lo} and {hi} {unit}."
+    iv = int(round(num))
+    if iv < lo or iv > hi:
+        return None, f"{label} must be between {lo} and {hi} {unit}."
+    return iv, None
+
+
+def validate_voice_settings(
+    *,
+    speed: float | None = None,
+    speed_a: float | None = None,
+    speed_b: float | None = None,
+    servo_angle: float | None = None,
+    servo_mode: str | None = None,
+    stop_cm: float | None = None,
+) -> dict:
+    """Validate requested speed/servo/ultrasonic settings and prepare hardware payloads."""
+    eff_a_in = speed_a if speed_a is not None else speed
+    eff_b_in = speed_b if speed_b is not None else speed
+
+    val_a, err_a = _parse_bounded_int(eff_a_in, "Motor speed", 0, 100, "percent")
+    if err_a:
+        return {"ok": False, "reason": "invalid_speed", "spoken_reply": err_a}
+    val_b, err_b = _parse_bounded_int(eff_b_in, "Motor speed", 0, 100, "percent")
+    if err_b:
+        return {"ok": False, "reason": "invalid_speed", "spoken_reply": err_b}
+    val_angle, err_ang = _parse_bounded_int(servo_angle, "Servo angle", 0, 180, "degrees")
+    if err_ang:
+        return {"ok": False, "reason": "invalid_servo_angle", "spoken_reply": err_ang}
+    val_stop_cm, err_stop = _parse_bounded_int(stop_cm, "Ultrasonic safety distance", 5, 100, "centimeters")
+    if err_stop:
+        return {"ok": False, "reason": "invalid_stop_cm", "spoken_reply": err_stop}
+
+    norm_mode: str | None = None
+    if servo_mode is not None:
+        raw_mode = str(servo_mode).strip().lower()
+        if raw_mode in ("sweep", "auto"):
+            norm_mode = "sweep"
+        elif raw_mode == "manual":
+            norm_mode = "manual"
+        else:
+            return {
+                "ok": False,
+                "reason": "invalid_servo_mode",
+                "spoken_reply": "Servo mode can only be manual or auto sweep.",
+            }
+    if val_angle is not None:
+        if norm_mode == "sweep":
+            return {
+                "ok": False,
+                "reason": "invalid_servo_mode",
+                "spoken_reply": "Choose either a servo angle or auto sweep mode, not both.",
+            }
+        norm_mode = "manual"
+    elif norm_mode == "manual":
+        return {
+            "ok": False,
+            "reason": "invalid_servo_angle",
+            "spoken_reply": "Tell me what angle between 0 and 180 degrees you want for the servo.",
+        }
+
+    config_payload: dict[str, int | str] = {}
+    if val_a is not None:
+        config_payload["speedA"] = val_a
+    if val_b is not None:
+        config_payload["speedB"] = val_b
+    if val_stop_cm is not None:
+        config_payload["stop_cm"] = val_stop_cm
+
+    servo_payload: dict[str, int | str] | None = None
+    if val_angle is not None:
+        servo_payload = {"cmd": "servo", "angle": val_angle}
+    elif norm_mode == "sweep":
+        servo_payload = {"cmd": "servo", "mode": "sweep"}
+
+    if not config_payload and servo_payload is None:
+        return {
+            "ok": False,
+            "reason": "no_changes",
+            "spoken_reply": "Tell me what you want to change: motor speed, servo angle, or ultrasonic safety distance.",
+        }
+
+    if status(devs["main"]) != "ONLINE":
+        return {
+            "ok": False,
+            "reason": "car_offline",
+            "spoken_reply": "The rover isn't connected right now, so I can't change its settings.",
+        }
+
+    if state["estop"] and ((val_a is not None and val_a > 0) or (val_b is not None and val_b > 0)):
+        return {
+            "ok": False,
+            "reason": "estop",
+            "spoken_reply": "Emergency stop is active. Please release E-stop before raising motor speed.",
+        }
+
+    phrases = []
+    if val_a is not None and val_b is not None:
+        if val_a == val_b:
+            phrases.append(f"motor speed to {val_a} percent")
+        else:
+            phrases.append(f"motor A speed to {val_a} percent and motor B speed to {val_b} percent")
+    elif val_a is not None:
+        phrases.append(f"motor A speed to {val_a} percent")
+    elif val_b is not None:
+        phrases.append(f"motor B speed to {val_b} percent")
+
+    if val_angle is not None:
+        phrases.append(f"servo angle to {val_angle} degrees")
+    elif norm_mode == "sweep":
+        phrases.append("servo mode to auto sweep")
+
+    if val_stop_cm is not None:
+        phrases.append(f"ultrasonic safety distance to {val_stop_cm} centimeters")
+
+    summary = _join_english_list(phrases)
+    changes = {
+        "speed_a": val_a,
+        "speed_b": val_b,
+        "servo_angle": val_angle,
+        "servo_mode": norm_mode,
+        "stop_cm": val_stop_cm,
+    }
+    return {
+        "ok": True,
+        "reason": "ok",
+        "summary": summary,
+        "changes": changes,
+        "config_payload": ({"cmd": "config", **config_payload} if config_payload else None),
+        "servo_payload": servo_payload,
+        "spoken_reply": f"Please confirm: should I set {summary}?",
+    }
+
+
+def _log_voice_alert(dir_code: str, seconds: float, ok: bool, reason: str, severity: str | None = None):
+    """Record every voice command and its validation outcome in safety_alerts."""
+    sev = severity or ("INFO" if ok else ("CRITICAL" if reason == "estop" else "ELEVATED"))
+    outcome = "OK" if ok else "REFUSED"
+    msg = f"Voice {dir_code or '?'} ({seconds:g}s): {outcome} [{reason}]"
+    alert(f"voice-{time.time_ns()}", sev, "VOICE", msg, command=dir_code or "?", hz=hazard(), cooldown=False)
+
+
+async def _execute_voice_sequence(seq_id: int, steps: list[dict], first_drive_id: int) -> None:
+    """Run remaining steps of an authorized multi-step voice sequence, aborting immediately on safety/stop."""
+    try:
+        cur_drive_id = first_drive_id
+        for idx, step in enumerate(steps):
+            step_dir = step["dir"]
+            step_s = float(step["seconds"])
+            if step_dir != "S":
+                deadline = time.monotonic() + step_s + 0.05
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    if voice_state["seq_id"] != seq_id:
+                        return
+                    if status(devs["main"]) != "ONLINE" or state["estop"]:
+                        _log_voice_alert(step_dir, step_s, False, "seq_abort_offline_or_estop")
+                        return
+                    main_data = devs["main"].get("data") or {}
+                    if int(main_data.get("drive_id") or 0) == cur_drive_id and not bool(main_data.get("drive_active")):
+                        end_reason = str(main_data.get("drive_end_reason") or "")
+                        if end_reason == "done":
+                            break
+                        if end_reason in ("blocked", "override", "stopped", "disconnect", "refused_speed0"):
+                            _log_voice_alert(step_dir, step_s, False, f"seq_abort_{end_reason}")
+                            return
+                    glove_node = devs["glove"]
+                    glove_cmd = str((glove_node.get("data") or {}).get("command") or "S").upper()
+                    if status(glove_node) == "ONLINE" and glove_cmd != "S":
+                        _log_voice_alert(step_dir, step_s, False, "seq_abort_glove_active")
+                        return
+                    if step_dir == "F":
+                        dist = main_data.get("distance_cm")
+                        stop_cm = int(main_data.get("stop_cm") if main_data.get("stop_cm") is not None else 20)
+                        if bool(main_data.get("blocked")) or (dist is not None and int(dist) <= stop_cm):
+                            _log_voice_alert("F", step_s, False, "seq_abort_blocked")
+                            with contextlib.suppress(HTTPException):
+                                await send("main", {"cmd": "drive", "dir": "S", "ms": 0, "id": 0})
+                            return
+
+            if idx + 1 >= len(steps):
+                return
+
+            # Brief settle pause between steps so motors stop cleanly before turning/reversing
+            gap_ticks = max(1, int(round(VOICE_SEQ_STEP_GAP_S / 0.05)))
+            for _ in range(gap_ticks):
+                await asyncio.sleep(0.05)
+                if voice_state["seq_id"] != seq_id:
+                    return
+
+            next_step = steps[idx + 1]
+            if next_step["dir"] == "S":
+                with contextlib.suppress(HTTPException):
+                    await send("main", {"cmd": "drive", "dir": "S", "ms": 0, "id": 0})
+                return
+
+            check = validate_voice_drive(next_step["dir"], next_step["seconds"], check_rate_limit=False)
+            if not check["ok"]:
+                _log_voice_alert(next_step["dir"], next_step["seconds"], False, f"seq_step_{check['reason']}")
+                return
+
+            voice_state["last_drive_t"] = time.time()
+            voice_state["drive_id"] = (voice_state["drive_id"] % 65000) + 1
+            cur_drive_id = voice_state["drive_id"]
+            try:
+                await send(
+                    "main",
+                    {"cmd": "drive", "dir": next_step["dir"], "ms": next_step["ms"], "id": cur_drive_id},
+                )
+            except HTTPException:
+                _log_voice_alert(next_step["dir"], next_step["seconds"], False, "seq_car_offline")
+                return
+            _log_voice_alert(next_step["dir"], next_step["seconds"], True, "seq_step_ok")
+    except asyncio.CancelledError:
+        return
+    finally:
+        if voice_state["seq_id"] == seq_id:
+            voice_state["seq_task"] = None
+
+
+@app.post("/api/voice/drive")
+async def api_voice_drive(req: VoiceDriveReq, request: Request):
+    await _check_voice_caller(request)
+    res = validate_voice_drive(req.dir, req.seconds)
+    if res["dir"] == "S":
+        return await api_voice_stop(request)
+
+    if not res["ok"]:
+        _log_voice_alert(res["dir"], float(req.seconds or 0), False, res["reason"])
+        return {
+            "ok": False,
+            "reason": res["reason"],
+            "spoken_reply": res["spoken_reply"],
+            "dir": res["dir"],
+            "seconds": res["seconds"],
+            "clamped": res["clamped"],
+        }
+
+    _cancel_voice_sequence()
+    voice_state["last_drive_t"] = time.time()
+    voice_state["drive_id"] = (voice_state["drive_id"] % 65000) + 1
+    ms = int(round(res["seconds"] * 1000))
+    try:
+        await send("main", {"cmd": "drive", "dir": res["dir"], "ms": ms, "id": voice_state["drive_id"]})
+    except HTTPException:
+        _log_voice_alert(res["dir"], res["seconds"], False, "car_offline")
+        return {
+            "ok": False,
+            "reason": "car_offline",
+            "spoken_reply": "The rover disconnected before I could start moving.",
+            "dir": res["dir"],
+            "seconds": 0.0,
+            "clamped": res["clamped"],
+        }
+
+    _log_voice_alert(res["dir"], res["seconds"], True, res["reason"])
+    return {
+        "ok": True,
+        "reason": res["reason"],
+        "spoken_reply": res["spoken_reply"],
+        "dir": res["dir"],
+        "seconds": res["seconds"],
+        "clamped": res["clamped"],
+        "drive_id": voice_state["drive_id"],
+    }
+
+
+@app.post("/api/voice/drive_sequence")
+async def api_voice_drive_sequence(req: VoiceDriveSeqReq, request: Request):
+    await _check_voice_caller(request)
+    raw_steps = [{"dir": s.dir, "seconds": s.seconds} for s in req.steps]
+    res = validate_voice_sequence(raw_steps)
+    if not res["ok"]:
+        _log_voice_alert("SEQ", 0.0, False, res["reason"])
+        return {
+            "ok": False,
+            "reason": res["reason"],
+            "spoken_reply": res["spoken_reply"],
+            "steps": [],
+        }
+
+    _cancel_voice_sequence()
+    steps = res["steps"]
+    first = steps[0]
+    voice_state["last_drive_t"] = time.time()
+    voice_state["drive_id"] = (voice_state["drive_id"] % 65000) + 1
+    first_drive_id = voice_state["drive_id"]
+    if first["dir"] == "S":
+        return await api_voice_stop(request)
+
+    try:
+        await send("main", {"cmd": "drive", "dir": first["dir"], "ms": first["ms"], "id": first_drive_id})
+    except HTTPException:
+        _log_voice_alert("SEQ", first["seconds"], False, "car_offline")
+        return {
+            "ok": False,
+            "reason": "car_offline",
+            "spoken_reply": "The rover disconnected before I could start the sequence.",
+            "steps": [],
+        }
+
+    seq_id = voice_state["seq_id"]
+    _log_voice_alert(first["dir"], first["seconds"], True, f"seq_start_{len(steps)}")
+    if len(steps) > 1:
+        voice_state["seq_task"] = asyncio.create_task(
+            _execute_voice_sequence(seq_id, steps, first_drive_id)
+        )
+
+    return {
+        "ok": True,
+        "reason": "ok",
+        "sequence_id": seq_id,
+        "steps": steps,
+        "spoken_reply": res["spoken_reply"],
+    }
+
+
+@app.post("/api/voice/stop")
+async def api_voice_stop(request: Request):
+    await _check_voice_caller(request)
+    _cancel_voice_sequence()
+    car_reached = False
+    try:
+        await send("main", {"cmd": "drive", "dir": "S", "ms": 0, "id": 0})
+        car_reached = True
+    except HTTPException:
+        car_reached = False
+    _log_voice_alert("S", 0.0, True, "stopped" if car_reached else "stopped_offline", severity="INFO")
+    return {
+        "ok": True,
+        "reason": "stopped" if car_reached else "stopped_offline",
+        "spoken_reply": "Stopped.",
+    }
+
+
+@app.post("/api/voice/settings")
+async def api_voice_settings(req: VoiceSettingsReq, request: Request):
+    await _check_voice_caller(request)
+    res = validate_voice_settings(
+        speed=req.speed,
+        speed_a=req.speed_a,
+        speed_b=req.speed_b,
+        servo_angle=req.servo_angle,
+        servo_mode=req.servo_mode,
+        stop_cm=req.stop_cm,
+    )
+    if not res["ok"]:
+        _log_voice_alert("CFG", 0.0, False, res["reason"])
+        return {
+            "ok": False,
+            "applied": False,
+            "needs_confirmation": False,
+            "reason": res["reason"],
+            "spoken_reply": res["spoken_reply"],
+        }
+
+    if not req.confirmed:
+        return {
+            "ok": True,
+            "applied": False,
+            "needs_confirmation": True,
+            "reason": "confirmation_required",
+            "summary": res["summary"],
+            "changes": res["changes"],
+            "spoken_reply": res["spoken_reply"],
+        }
+
+    try:
+        if res["config_payload"] is not None:
+            await send("main", res["config_payload"])
+        if res["servo_payload"] is not None:
+            await send("main", res["servo_payload"])
+    except HTTPException:
+        _log_voice_alert("CFG", 0.0, False, "car_offline")
+        return {
+            "ok": False,
+            "applied": False,
+            "needs_confirmation": False,
+            "reason": "car_offline",
+            "spoken_reply": "The rover disconnected before I could apply those settings.",
+        }
+
+    alert(
+        f"voice-cfg-{time.time_ns()}",
+        "INFO",
+        "VOICE",
+        f"Voice settings updated: {res['summary']}",
+        command="CFG",
+        hz=hazard(),
+        cooldown=False,
+    )
+    return {
+        "ok": True,
+        "applied": True,
+        "needs_confirmation": False,
+        "reason": "applied",
+        "summary": res["summary"],
+        "changes": res["changes"],
+        "spoken_reply": f"Done. I set {res['summary']}.",
+    }
+
+
+def classify_gas_level(gas_raw: int | None) -> str | None:
+    """Classify raw MQ ADC reading into SAFE / WARNING / DANGER using warn>=1500, danger>=2500."""
+    if gas_raw is None or gas_raw < 0 or gas_raw > 4095:
+        return None
+    if gas_raw >= VOICE_GAS_DANGER_RAW:
+        return "DANGER"
+    if gas_raw >= VOICE_GAS_WARN_RAW:
+        return "WARNING"
+    return "SAFE"
+
+
+def _valid_float(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _valid_int(val) -> int | None:
+    num = _valid_float(val)
+    return int(round(num)) if num is not None else None
+
+
+def build_voice_status(topic: str = "all", now: float | None = None) -> dict:
+    """Build Stage 2 deterministic sensor/actuator/node status with strict 5s freshness & dht_ok checks."""
+    norm_topic = (topic or "all").strip().lower()
+    if norm_topic in ("esp", "esps", "node", "devices", "boards"):
+        norm_topic = "nodes"
+    elif norm_topic in ("person", "people", "human", "humans", "camera", "detection", "anyone"):
+        norm_topic = "vision"
+    if norm_topic not in ("all", "speed", "servo", "temperature", "humidity", "environment", "gas", "distance", "nodes", "vision"):
+        norm_topic = "all"
+
+    now_t = time.time() if now is None else float(now)
+    main_node = devs["main"]
+    data = main_node.get("data") or {}
+    ws_connected = main_node.get("ws") is not None
+    raw_ts = main_node.get("data_t")
+    ts = float(raw_ts) if (raw_ts is not None and float(raw_ts) > 0) else float(main_node.get("last") or 0.0)
+    age_s = round(max(0.0, now_t - ts), 2) if ts > 0 else None
+    fresh = bool(ws_connected and data and ts > 0 and (now_t - ts) <= VOICE_STATUS_STALE_S)
+
+    glove_espnow = bool(fresh and data.get("glove_link"))
+    node_map: dict[str, dict] = {}
+    online_titles: list[str] = []
+    silent_titles: list[str] = []
+    offline_titles: list[str] = []
+    for nid, (title, proto) in NODES.items():
+        nd = devs[nid]
+        st = status(nd)
+        entry = {
+            "node_id": nid,
+            "title": title,
+            "proto": proto,
+            "status": st,
+            "online": st == "ONLINE",
+            "ip": nd.get("ip"),
+            "rssi": nd.get("rssi"),
+            "rtt": nd.get("rtt"),
+        }
+        if nid == "glove":
+            entry["esp_now_linked"] = glove_espnow
+        node_map[nid] = entry
+        if st == "ONLINE":
+            online_titles.append(title)
+        elif st == "SILENT":
+            silent_titles.append(title)
+        else:
+            offline_titles.append(title)
+
+    spd_a = _valid_int(data.get("speedA")) if fresh else None
+    spd_b = _valid_int(data.get("speedB")) if fresh else None
+    speed_ok = spd_a is not None and spd_b is not None
+
+    srv_angle = _valid_int(data.get("servo")) if fresh else None
+    raw_mode = data.get("servo_mode") if fresh else None
+    srv_mode = str(raw_mode).strip().lower() if isinstance(raw_mode, str) and raw_mode.strip() else None
+    servo_ok = srv_angle is not None and 0 <= srv_angle <= 180 and srv_mode is not None
+
+    dht_ok = bool(fresh and data.get("dht_ok") is True)
+    temp_raw = _valid_float(data.get("temp_c")) if dht_ok else None
+    hum_raw = _valid_float(data.get("hum_pct")) if dht_ok else None
+    temp_c = round(temp_raw, 1) if temp_raw is not None else None
+    hum_pct = round(hum_raw, 1) if hum_raw is not None else None
+    temp_ok = temp_c is not None
+    hum_ok = hum_pct is not None
+
+    gas_raw = _valid_int(data.get("gas_raw")) if fresh else None
+    gas_level = classify_gas_level(gas_raw) if gas_raw is not None else None
+    gas_ok = gas_raw is not None and gas_level is not None
+
+    dist_raw = _valid_int(data.get("distance_cm")) if fresh else None
+    stop_cm_val = _valid_int(data.get("stop_cm")) if fresh else None
+    dist_blocked = bool(data.get("blocked")) if fresh else None
+    dist_ok = dist_raw is not None and dist_raw >= 0
+
+    speed_text = (
+        (
+            f"Motor A and B are both set to {spd_a} percent."
+            if spd_a == spd_b
+            else f"Motor A is at {spd_a} percent and Motor B is at {spd_b} percent."
+        )
+        if speed_ok
+        else "The motor speed telemetry is not responding."
+    )
+    servo_text = (
+        f"The servo is at {srv_angle} degrees in {srv_mode} mode."
+        if servo_ok
+        else "The servo sensor is not responding."
+    )
+    temp_text = (
+        f"The temperature is {temp_c:g} degrees Celsius."
+        if temp_ok
+        else "The temperature sensor is not responding."
+    )
+    hum_text = (
+        f"Humidity is {hum_pct:g} percent."
+        if hum_ok
+        else "The humidity sensor is not responding."
+    )
+    gas_text = (
+        f"The gas reading is {gas_raw}, which is {gas_level}."
+        if gas_ok
+        else "The gas sensor is not responding."
+    )
+    if not dist_ok:
+        dist_text = "The ultrasonic distance sensor is not responding."
+    elif dist_raw >= 999:
+        thresh = f", and my ultrasonic safety stop distance is set to {stop_cm_val} centimeters" if stop_cm_val is not None else ""
+        dist_text = f"No obstacle detected in range{thresh}."
+    else:
+        is_blk = bool(dist_blocked or (stop_cm_val is not None and dist_raw <= stop_cm_val))
+        blk_note = " (forward movement is blocked)" if is_blk else ""
+        thresh = f", with safety stop set to {stop_cm_val} centimeters" if stop_cm_val is not None else ""
+        dist_text = f"The nearest obstacle is {dist_raw} centimeters in front of me{blk_note}{thresh}."
+
+    if not online_titles and not silent_titles:
+        nodes_text = "No ESP32 boards are connected right now. All three are offline."
+    else:
+        node_bits = []
+        if online_titles:
+            node_bits.append(f"Connected ESPs right now: {_join_english_list(online_titles)}")
+        if silent_titles:
+            node_bits.append(f"silent: {_join_english_list(silent_titles)}")
+        if offline_titles:
+            node_bits.append(f"offline: {_join_english_list(offline_titles)}")
+        nodes_text = "; ".join(node_bits) + "."
+        if glove_espnow and not node_map["glove"]["online"]:
+            nodes_text += " ESP32 Glove is actively linked over ESP-NOW through the main car."
+
+    if norm_topic == "speed":
+        spoken = speed_text
+        topic_ok = speed_ok
+    elif norm_topic == "servo":
+        spoken = servo_text
+        topic_ok = servo_ok
+    elif norm_topic == "temperature":
+        spoken = temp_text
+        topic_ok = temp_ok
+    elif norm_topic == "humidity":
+        spoken = hum_text
+        topic_ok = hum_ok
+    elif norm_topic == "environment":
+        if temp_ok and hum_ok:
+            spoken = f"The temperature is {temp_c:g} degrees Celsius and humidity is {hum_pct:g} percent."
+        elif not temp_ok and not hum_ok:
+            spoken = "The temperature and humidity sensors are not responding."
+        else:
+            spoken = f"{temp_text} {hum_text}"
+        topic_ok = temp_ok and hum_ok
+    elif norm_topic == "gas":
+        spoken = gas_text
+        topic_ok = gas_ok
+    elif norm_topic == "distance":
+        spoken = dist_text
+        topic_ok = dist_ok
+    elif norm_topic == "nodes":
+        spoken = nodes_text
+        topic_ok = True
+    elif norm_topic == "vision":
+        vis = _public_vision_state(now=now_t)
+        cam_fresh = bool(state.get("jpg") and vis["updated_at"] > 0 and (now_t - vis["updated_at"]) <= VISION_STALE_S)
+        if not vis["model_loaded"]:
+            spoken = "My person detection model is not loaded right now."
+            topic_ok = False
+        elif not cam_fresh:
+            spoken = "The camera vision stream is not responding right now."
+            topic_ok = False
+        elif vis["person_detected"]:
+            conf_pct = int(round(vis["confidence"] * 100))
+            cnt = vis["person_count"]
+            noun = "one person" if cnt == 1 else f"{cnt} people"
+            spoken = f"I see {noun} on camera right now with {conf_pct} percent confidence, and I synced it to the database."
+            topic_ok = True
+        else:
+            spoken = "No person is detected on camera right now."
+            topic_ok = True
+    else:
+        if not fresh:
+            spoken = "My sensors are not responding right now because rover telemetry is offline or older than 5 seconds."
+            topic_ok = False
+        else:
+            parts = [
+                (f"motors at {spd_a}% and {spd_b}%" if spd_a != spd_b else f"both motors at {spd_a}%")
+                if speed_ok
+                else "motor speeds are not responding",
+                f"servo at {srv_angle} degrees in {srv_mode} mode" if servo_ok else "servo is not responding",
+                f"temperature {temp_c:g} degrees Celsius" if temp_ok else "temperature sensor is not responding",
+                f"humidity {hum_pct:g} percent" if hum_ok else "humidity sensor is not responding",
+                f"gas {gas_raw} ({gas_level})" if gas_ok else "gas sensor is not responding",
+            ]
+            if dist_ok:
+                dist_part = "no obstacle in range" if dist_raw >= 999 else f"obstacle {dist_raw} cm ahead"
+                if stop_cm_val is not None:
+                    dist_part += f" (safety stop {stop_cm_val} cm)"
+                parts.append(dist_part)
+            spoken = f"{parts[0].capitalize()}, " + ", ".join(parts[1:-1]) + f", and {parts[-1]}."
+            topic_ok = speed_ok and servo_ok and temp_ok and hum_ok and gas_ok
+
+    return {
+        "ok": topic_ok,
+        "online": ws_connected,
+        "fresh": fresh,
+        "age_s": age_s,
+        "topic": norm_topic,
+        "estop": bool(state["estop"]),
+        "speed": {"ok": speed_ok, "speedA": spd_a, "speedB": spd_b},
+        "servo": {"ok": servo_ok, "angle": srv_angle, "mode": srv_mode},
+        "temperature": {"ok": temp_ok, "temp_c": temp_c, "dht_ok": dht_ok},
+        "humidity": {"ok": hum_ok, "hum_pct": hum_pct, "dht_ok": dht_ok},
+        "gas": {"ok": gas_ok, "gas_raw": gas_raw, "level": gas_level},
+        "distance": {
+            "ok": dist_ok,
+            "distance_cm": dist_raw,
+            "stop_cm": stop_cm_val,
+            "blocked": dist_blocked,
+        },
+        "vision": _public_vision_state(now=now_t),
+        "nodes": node_map,
+        "connected_nodes": online_titles,
+        "spoken_reply": spoken,
+    }
+
+
+@app.get("/api/voice/status")
+async def api_voice_status(request: Request, topic: str = Query(default="all")):
+    await _check_voice_caller(request)
+    return build_voice_status(topic=topic)
+
+
+class VoiceDbQueryReq(BaseModel):
+    sql: str
+
+
+_DB_ALLOWED_TABLES = frozenset(
+    {"telemetry_logs", "safety_alerts", "device_nodes", "vision_snapshots", "vehicle_sessions"}
+)
+_DB_BLOCKED_IDENT_RE = re.compile(
+    r"\b(users|email_otps|auth_sessions|pg_catalog|information_schema|pg_[a-z0-9_]+|image_data)\b",
+    re.IGNORECASE,
+)
+_DB_FORBIDDEN_KW_RE = re.compile(
+    r"\b(insert|update|delete|drop|alter|truncate|create|replace|grant|revoke|"
+    r"execute|call|copy|set|do|lock|vacuum|analyze|into|merge|upsert|"
+    r"pg_sleep|pg_read_file|pg_ls_dir|lo_import|lo_export|dblink|current_setting|txid_current)\b",
+    re.IGNORECASE,
+)
+VOICE_DB_MAX_ROWS = 25
+
+
+def validate_readonly_sql(sql: str) -> tuple[bool, str, str]:
+    """Validate that an analytical SQL query is a single read-only SELECT on allowed telemetry tables."""
+    raw = (sql or "").strip()
+    if not raw:
+        return False, "", "Empty SQL query."
+    if raw.endswith(";"):
+        raw = raw[:-1].strip()
+    if not raw:
+        return False, "", "Empty SQL query."
+    if "--" in raw or "/*" in raw or "*/" in raw:
+        return False, "", "SQL comments are not allowed."
+
+    stripped_strings = re.sub(r"'(?:''|[^'])*'", "''", raw)
+    if ";" in stripped_strings:
+        return False, "", "Only a single SELECT statement is allowed."
+    if not re.match(r"^(?:select|with)\b", stripped_strings, re.IGNORECASE):
+        return False, "", "Only SELECT (or WITH ... SELECT) queries are permitted."
+    if re.match(r"^with\b", stripped_strings, re.IGNORECASE) and not re.search(r"\bselect\b", stripped_strings, re.IGNORECASE):
+        return False, "", "WITH query must contain SELECT."
+    if _DB_FORBIDDEN_KW_RE.search(stripped_strings):
+        return False, "", "Write, DDL, and system-control keywords are not permitted."
+    if _DB_BLOCKED_IDENT_RE.search(stripped_strings):
+        return False, "", "That table or column is restricted."
+
+    # Check both allowed-table presence AND forbid SELECT * on vision_snapshots (avoids image_data bytea)
+    lower_no_str = stripped_strings.lower()
+    if not any(re.search(rf"\b{tbl}\b", lower_no_str) for tbl in _DB_ALLOWED_TABLES):
+        return False, "", "Query must reference one of the rover telemetry/alert/session/node/vision tables."
+    if re.search(r"\bvision_snapshots\b", lower_no_str) and re.search(r"\bselect\s+\*", lower_no_str):
+        return False, "", "Select explicit columns instead of SELECT * on vision_snapshots."
+    return True, raw, ""
+
+
+def _serialize_db_value(val):
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return round(val, 3) if math.isfinite(val) else None
+    if isinstance(val, datetime):
+        dt = val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_local_tz()).strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return f"<binary {len(val)} bytes>"
+    if isinstance(val, (dict, list)):
+        return val
+    try:
+        num = float(val)
+        return round(num, 3) if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return str(val)
+
+
+@app.post("/api/voice/db/query")
+async def api_voice_db_query(req: VoiceDbQueryReq, request: Request):
+    await _check_voice_caller(request)
+    ok, norm_sql, err = validate_readonly_sql(req.sql)
+    if not ok:
+        return {
+            "ok": False,
+            "reason": "invalid_sql",
+            "error": err,
+            "row_count": 0,
+            "rows": [],
+            "spoken_reply": err,
+        }
+
+    try:
+        pool = await _get_pg_pool()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "db_unavailable",
+            "error": f"{type(exc).__name__}: {exc}",
+            "row_count": 0,
+            "rows": [],
+            "spoken_reply": "My cloud database isn't reachable right now.",
+        }
+
+    if pool is None:
+        return {
+            "ok": False,
+            "reason": "db_unconfigured",
+            "error": "DATABASE_URL is not configured.",
+            "row_count": 0,
+            "rows": [],
+            "spoken_reply": "Database connection isn't configured right now.",
+        }
+
+    raw_off = datetime.now().astimezone().strftime("%z") or "+0000"
+    tz_sql = f"{raw_off[:3]}:{raw_off[3:]}" if len(raw_off) == 5 else "+00:00"
+    try:
+        async with pool.acquire() as c:
+            async with c.transaction(readonly=True):
+                if re.fullmatch(r"[+-]\d{2}:\d{2}", tz_sql):
+                    await c.execute(f"SET LOCAL TIME ZONE '{tz_sql}'")
+                await c.execute("SET LOCAL statement_timeout = '3000'")
+                records = await c.fetch(norm_sql)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": "sql_error",
+            "error": f"{type(exc).__name__}: {exc}",
+            "row_count": 0,
+            "rows": [],
+            "spoken_reply": "I hit a snag running that database lookup.",
+        }
+
+    out_rows = [
+        {k: _serialize_db_value(v) for k, v in dict(r).items()}
+        for r in records[:VOICE_DB_MAX_ROWS]
+    ]
+    return {
+        "ok": True,
+        "reason": "ok",
+        "row_count": len(out_rows),
+        "total_fetched": len(records),
+        "truncated": len(records) > VOICE_DB_MAX_ROWS,
+        "rows": out_rows,
+    }
+
+
+class VoiceAgentChatReq(BaseModel):
+    text: str
+
+
+class VoiceTtsReq(BaseModel):
+    text: str
+
+
+class _DashboardAgentClient:
+    """In-process RoverVoiceClient bridge executing on the live FastAPI event loop."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def _call_coro(self, coro, timeout_s: float = 10.0) -> dict:
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return fut.result(timeout=timeout_s)
+
+    @staticmethod
+    def _internal_req():
+        hdrs = {"X-Voice-Token": VOICE_SECRET} if VOICE_SECRET else {}
+        return type(
+            "_InternalReq",
+            (),
+            {
+                "headers": hdrs,
+                "cookies": {},
+                "query_params": {},
+                "client": type("_C", (), {"host": "127.0.0.1"})(),
+            },
+        )()
+
+    def drive(self, dir_code: str, seconds: float | None = None) -> dict:
+        return self._call_coro(
+            api_voice_drive(VoiceDriveReq(dir=dir_code, seconds=seconds), self._internal_req())
+        )
+
+    def drive_sequence(self, steps: list[dict]) -> dict:
+        step_reqs = [VoiceDriveStepReq(dir=str(s.get("dir") or ""), seconds=s.get("seconds")) for s in steps]
+        return self._call_coro(
+            api_voice_drive_sequence(VoiceDriveSeqReq(steps=step_reqs), self._internal_req())
+        )
+
+    def stop(self) -> dict:
+        return self._call_coro(api_voice_stop(self._internal_req()))
+
+    def get_status(self, topic: str = "all") -> dict:
+        return build_voice_status(topic=topic)
+
+    def propose_settings(self, **kwargs) -> dict:
+        req = VoiceSettingsReq(**{k: v for k, v in kwargs.items() if v is not None}, confirmed=False)
+        return self._call_coro(api_voice_settings(req, self._internal_req()))
+
+    def apply_settings(self, payload: dict) -> dict:
+        clean = {k: v for k, v in (payload or {}).items() if v is not None and k != "confirmed"}
+        req = VoiceSettingsReq(**clean, confirmed=True)
+        return self._call_coro(api_voice_settings(req, self._internal_req()))
+
+    def query_database(self, sql: str) -> dict:
+        return self._call_coro(
+            api_voice_db_query(VoiceDbQueryReq(sql=sql), self._internal_req()),
+            timeout_s=12.0,
+        )
+
+
+_dashboard_agents: dict[str, object] = {}
+
+
+def _get_dashboard_agent(session_key: str, loop: asyncio.AbstractEventLoop):
+    from voice_agent.config import load_config
+    from voice_agent.llm_agent import NaturalLanguageAgent
+
+    agent = _dashboard_agents.get(session_key)
+    if agent is None:
+        if len(_dashboard_agents) >= 16:
+            _dashboard_agents.pop(next(iter(_dashboard_agents)))
+        cfg = load_config()
+        agent = NaturalLanguageAgent(cfg, _DashboardAgentClient(loop))
+        _dashboard_agents[session_key] = agent
+    else:
+        agent.client._loop = loop
+    return agent
+
+
+def _agent_session_key(request: Request) -> str:
+    tok = _extract_token(request) or ""
+    return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16] if tok else "local"
+
+
+@app.get("/api/voice/agent/info")
+async def api_voice_agent_info(request: Request):
+    await _check_voice_caller(request)
+    from voice_agent.config import load_config
+
+    cfg = load_config()
+    return {
+        "ok": True,
+        "gemini_configured": bool(cfg.gemini_api_key and cfg.gemini_model),
+        "gemini_model": cfg.gemini_model,
+        "gemini_fallback_models": list(cfg.gemini_fallback_models),
+        "ollama_enabled": cfg.ollama_enabled,
+        "tts_engine": cfg.tts_engine,
+        "elevenlabs_configured": bool(cfg.elevenlabs_api_key),
+        "elevenlabs_voice_id": cfg.elevenlabs_voice_id,
+        "tts_gender": cfg.tts_gender,
+        "whisper_model": cfg.whisper_model,
+        "db_configured": bool(DB_URL),
+        "db_ok": bool(db["ok"]),
+        "limits": {
+            "default_drive_s": DEFAULT_DRIVE_S,
+            "max_fwd_s": MAX_DRIVE_FWD_S,
+            "max_rev_s": MAX_DRIVE_REV_S,
+            "max_turn_s": MAX_DRIVE_TURN_S,
+        },
+    }
+
+
+@app.post("/api/voice/agent/chat")
+async def api_voice_agent_chat(req: VoiceAgentChatReq, request: Request):
+    await _check_voice_caller(request)
+    text = (req.text or "").strip()
+    if not text:
+        raise HTTPException(400, "Message text is required.")
+    loop = asyncio.get_running_loop()
+    agent = _get_dashboard_agent(_agent_session_key(request), loop)
+    out = await asyncio.to_thread(agent.respond, text)
+    pending_cfg = getattr(agent, "_pending_settings", None)
+    return {
+        "ok": out.get("action") not in ("error", "rate_limit", "unconfigured"),
+        "action": out.get("action"),
+        "reply": out.get("reply"),
+        "provider": out.get("provider"),
+        "detail": out.get("detail"),
+        "tool_results": out.get("tool_results") or [],
+        "pending_settings": pending_cfg,
+    }
+
+
+@app.post("/api/voice/agent/reset")
+async def api_voice_agent_reset(request: Request):
+    await _check_voice_caller(request)
+    key = _agent_session_key(request)
+    agent = _dashboard_agents.get(key)
+    if agent is not None:
+        agent.history.clear()
+        agent.clear_pending_settings()
+    return {"ok": True}
+
+
+@app.post("/api/voice/tts")
+async def api_voice_tts(req: VoiceTtsReq, request: Request):
+    await _check_voice_caller(request)
+    msg = (req.text or "").strip()
+    if not msg:
+        raise HTTPException(400, "TTS text is required.")
+    from voice_agent.config import load_config
+    from voice_agent.tts import _fetch_elevenlabs_mp3
+
+    cfg = load_config()
+    if not cfg.elevenlabs_api_key:
+        return JSONResponse(
+            {"ok": False, "fallback": "browser", "reason": "ELEVENLABS_API_KEY is not set."},
+            status_code=503,
+        )
+    try:
+        mp3_bytes = await asyncio.to_thread(
+            _fetch_elevenlabs_mp3,
+            msg[:800],
+            cfg.elevenlabs_api_key,
+            cfg.elevenlabs_voice_id,
+            cfg.elevenlabs_model_id,
+        )
+        return Response(content=mp3_bytes, media_type="audio/mpeg")
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "fallback": "browser", "reason": str(exc)},
+            status_code=503,
+        )
 
 
 @app.get("/api/health")
@@ -2145,6 +3541,122 @@ def api_ack_alert(alert_id: int, _auth: dict = Depends(require_auth)):
     raise HTTPException(404, "alert not found")
 
 
+def _image_mime(data: bytes | None) -> str:
+    """Detect browser MIME type from encoded frame magic bytes."""
+    if not data:
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8"):
+        return "image/jpeg"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return "image/gif"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return "image/jpeg"
+
+
+def _is_valid_image_bytes(data: bytes | None) -> bool:
+    return bool(
+        data
+        and (
+            data.startswith(b"\xff\xd8")
+            or data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith(b"GIF87a")
+            or data.startswith(b"GIF89a")
+            or data.startswith(b"BM")
+        )
+    )
+
+
+def _set_cam_frame(frame_bytes: bytes) -> None:
+    """Publish latest encoded camera frame and immediately wake streaming and detector tasks."""
+    now_t = time.time()
+    state["jpg"] = frame_bytes
+    state["jpg_t"] = now_t
+    state["cam_t"] = now_t
+    for ev in list(_cam_waiters):
+        ev.set()
+    _signal_loop_event(_vision_wake, _vision_wake_loop)
+
+
+def _apply_vision_detection(res: dict, frame_bytes: bytes, now_t: float | None = None) -> None:
+    """Update live vision state and enqueue DB sync immediately when a person is detected."""
+    t = time.time() if now_t is None else float(now_t)
+    was_detected = bool(vision_state.get("person_detected"))
+    detected = bool(res.get("person_detected"))
+    conf = round(float(res.get("confidence") or 0.0), 4) if detected else 0.0
+    count = int(res.get("person_count") or 0) if detected else 0
+    fps_val = int((devs["cam"].get("data") or {}).get("fps") or 0)
+    hz_val = hazard()
+
+    vision_state["model_loaded"] = bool(res.get("model_loaded", vision_state.get("model_loaded")))
+    vision_state["error"] = res.get("error")
+    vision_state["inference_ms"] = round(float(res.get("inference_ms") or 0.0), 2)
+    vision_state["updated_at"] = t
+    vision_state["person_detected"] = detected
+    vision_state["person_count"] = count
+    vision_state["confidence"] = conf
+    vision_state["detections"] = list(res.get("detections") or []) if detected else []
+
+    if detected:
+        should_sync = (not was_detected) or (
+            t - float(vision_state.get("last_sync_at") or 0.0) >= PERSON_SYNC_INTERVAL_S
+        )
+        if should_sync:
+            snap_row = dict(
+                device_id=UNIT,
+                fps=fps_val,
+                person_detected=True,
+                confidence=conf,
+                hazard_score=hz_val,
+                image_data=frame_bytes,
+                image_size_bytes=len(frame_bytes),
+            )
+            pending.append(("vision_snapshots", snap_row))
+            vision_state["last_sync_at"] = t
+            vision_state["events_synced"] = int(vision_state.get("events_synced") or 0) + 1
+            vision_events.appendleft({
+                "captured_at": _fmt_dt_local(t),
+                "device_id": UNIT,
+                "fps": fps_val,
+                "person_detected": True,
+                "person_count": count,
+                "confidence": conf,
+                "hazard_score": hz_val,
+                "image_size_bytes": len(frame_bytes),
+            })
+            conf_pct = int(round(conf * 100))
+            noun = "Person" if count == 1 else f"{count} people"
+            alert(
+                "person-detected",
+                "ELEVATED",
+                "VISION",
+                f"{noun} detected on camera ({conf_pct}% confidence)",
+                hz=hz_val,
+            )
+            _wake_db_writer()
+    else:
+        should_log_idle = was_detected or (
+            devs["cam"]["ws"] is not None
+            and (t - float(vision_state.get("last_clear_sync_at") or 0.0) >= VISION_IDLE_LOG_INTERVAL_S)
+        )
+        if should_log_idle:
+            vision_state["last_clear_sync_at"] = t
+            pending.append((
+                "vision_snapshots",
+                dict(
+                    device_id=UNIT,
+                    fps=fps_val,
+                    person_detected=False,
+                    confidence=0.0,
+                    hazard_score=hz_val,
+                    image_data=None,
+                    image_size_bytes=0,
+                ),
+            ))
+
+
 @app.get("/api/cam-status")
 @app.get("/api/camera/status")
 def api_cam_status(_auth: dict = Depends(require_auth)):
@@ -2157,33 +3669,95 @@ def api_cam_status(_auth: dict = Depends(require_auth)):
         "cam_ip": cam_node.get("ip"),
         "cam_data": cam_node.get("data", {}),
         "upstream_configured": bool(CAMERA_STREAM_URL),
+        "vision": _public_vision_state(),
     }
+
+
+@app.get("/api/vision/status")
+def api_vision_status(_auth: dict = Depends(require_auth)):
+    """Live YOLOv8n-pose person detection state and database sync counters."""
+    return _public_vision_state()
+
+
+@app.get("/api/vision/snapshots")
+async def api_vision_snapshots(limit: int = Query(default=20, ge=1, le=50), _auth: dict = Depends(require_auth)):
+    """Return recent person-detection snapshots synced to Supabase (or in-memory buffer if offline)."""
+    if db["pool"] is not None:
+        try:
+            async with db["pool"].acquire() as c:
+                rows = await c.fetch(
+                    """
+                    SELECT id, captured_at, device_id, fps, person_detected, confidence, hazard_score, image_size_bytes
+                    FROM public.vision_snapshots
+                    WHERE person_detected = TRUE
+                    ORDER BY captured_at DESC
+                    LIMIT $1
+                    """,
+                    int(limit),
+                )
+            return {
+                "source": "supabase",
+                "vision": _public_vision_state(),
+                "snapshots": [{k: _serialize_db_value(v) for k, v in dict(r).items()} for r in rows],
+            }
+        except Exception as exc:
+            print("[vision-api]", type(exc).__name__, exc)
+    return {
+        "source": "memory",
+        "vision": _public_vision_state(),
+        "snapshots": list(vision_events)[:limit],
+    }
+
+
+@app.get("/api/vision/snapshots/{snap_id}/image")
+async def api_vision_snapshot_image(snap_id: int, _auth: dict = Depends(require_auth)):
+    """Return stored image_data bytes for one person-detection snapshot from Supabase."""
+    if db["pool"] is None:
+        raise HTTPException(503, "Database not connected")
+    row = await db["pool"].fetchrow(
+        "SELECT image_data FROM public.vision_snapshots WHERE id = $1",
+        int(snap_id),
+    )
+    if not row or not row["image_data"]:
+        raise HTTPException(404, "Snapshot image not found")
+    raw = bytes(row["image_data"])
+    return Response(raw, media_type=_image_mime(raw), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/camera/stream")
 async def api_camera_stream(_auth: dict = Depends(require_auth)):
-    """MJPEG stream relay served from backend-buffered frames (never exposes camera IP)."""
+    """Event-driven multipart MJPEG/PNG stream relay buffered by backend (never exposes camera IP)."""
     if not state["jpg"] and status(devs["cam"]) != "ONLINE" and not CAMERA_STREAM_URL:
         raise HTTPException(503, "camera stream unavailable")
 
     async def frame_generator():
+        ev = asyncio.Event()
+        _cam_waiters.add(ev)
         last_t = 0.0
-        idle_ticks = 0
-        while True:
-            jpg = state["jpg"]
-            jpg_t = state.get("jpg_t", 0)
-            if jpg and jpg_t != last_t:
-                last_t = jpg_t
-                idle_ticks = 0
-                header = (
-                    f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
-                ).encode("ascii")
-                yield header + jpg + b"\r\n"
-            else:
-                idle_ticks += 1
-                if idle_ticks > 40:  # ~8s with no frames -> close cleanly
-                    break
-            await asyncio.sleep(0.2)
+        idle_waits = 0
+        try:
+            while True:
+                frame = state["jpg"]
+                frame_t = state.get("jpg_t", 0)
+                if frame and frame_t != last_t:
+                    last_t = frame_t
+                    idle_waits = 0
+                    mime = _image_mime(frame)
+                    header = (
+                        f"--frame\r\nContent-Type: {mime}\r\nContent-Length: {len(frame)}\r\n\r\n"
+                    ).encode("ascii")
+                    yield header + frame + b"\r\n"
+                ev.clear()
+                if state.get("jpg_t", 0) != last_t:
+                    continue
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    idle_waits += 1
+                    if idle_waits >= 5:  # ~10s with no new frames -> close cleanly
+                        break
+        finally:
+            _cam_waiters.discard(ev)
 
     return StreamingResponse(
         frame_generator(),
@@ -2194,8 +3768,10 @@ async def api_camera_stream(_auth: dict = Depends(require_auth)):
 
 @app.get("/latest.jpg")
 def latest(_auth: dict = Depends(require_auth)):
-    if not state["jpg"]: raise HTTPException(404, "no frame yet")
-    return Response(state["jpg"], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    if not state["jpg"]:
+        raise HTTPException(404, "no frame yet")
+    frame = state["jpg"]
+    return Response(frame, media_type=_image_mime(frame), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/")
@@ -2228,12 +3804,136 @@ async def watchdog():
             last[k] = s
 
 
+_RGB565_LUT: tuple[bytes, ...] | None = None
+
+
+def _get_rgb565_lut() -> tuple[bytes, ...]:
+    global _RGB565_LUT
+    if _RGB565_LUT is None:
+        _RGB565_LUT = tuple(
+            bytes(
+                (
+                    (((v >> 11) & 0x1F) << 3) | (((v >> 11) & 0x1F) >> 2),
+                    (((v >> 5) & 0x3F) << 2) | (((v >> 5) & 0x3F) >> 4),
+                    ((v & 0x1F) << 3) | ((v & 0x1F) >> 2),
+                )
+            )
+            for v in range(65536)
+        )
+    return _RGB565_LUT
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _rgb565_to_browser_image(raw_px: bytes, width: int, height: int, fmt: int = 2) -> bytes:
+    """Convert a RAW1 frame (RGB565 or embedded JPEG fmt=3) into browser-ready image bytes."""
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid frame dimensions")
+    if fmt == 3:
+        if _is_valid_image_bytes(raw_px):
+            return raw_px
+        raise ValueError("Invalid RAW1 JPEG payload")
+    expected = width * height * 2
+    if len(raw_px) < expected:
+        raise ValueError(f"Short RGB565 payload: {len(raw_px)} < {expected}")
+
+    if CAM_RGB565_ENDIAN == "little":
+        endian = "<"
+    elif CAM_RGB565_ENDIAN == "big":
+        endian = ">"
+    else:
+        endian = "<" if fmt == 1 else ">"
+
+    lut = _get_rgb565_lut()
+    pixels = struct.unpack(f"{endian}{width * height}H", raw_px[:expected])
+    rgb = b"".join(map(lut.__getitem__, pixels))
+    stride = width * 3
+    mv = memoryview(rgb)
+    scanlines = b"".join(b"\x00" + mv[r * stride : (r + 1) * stride] for r in range(height))
+    idat = zlib.compress(scanlines, level=0)
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _iter_raw1_frames(resp):
+    """Yield (width, height, fmt, raw_bytes) tuples from a RAW1 HTTP byte stream using read1."""
+    read_fn = getattr(resp, "read1", None) or resp.read
+    buf = bytearray()
+    while True:
+        chunk = read_fn(65536)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        while True:
+            idx = buf.find(b"RAW1")
+            if idx == -1:
+                if len(buf) > 3:
+                    del buf[:-3]
+                break
+            if idx > 0:
+                del buf[:idx]
+            if len(buf) < 16:
+                break
+            _magic, w, h, fmt, pad, byte_len = struct.unpack("<4sHHB3sI", buf[:16])
+            valid_raw = fmt in (1, 2) and byte_len == w * h * 2
+            valid_jpg = (
+                fmt == 3
+                and pad == b"\x00\x00\x00"
+                and 64 <= byte_len <= max(4096, min(w * h * 3 + 4096, 524288))
+            )
+            if w == 0 or h == 0 or w > 1600 or h > 1200 or not (valid_raw or valid_jpg):
+                del buf[:1]
+                continue
+            if fmt == 3 and len(buf) >= 18 and buf[16:18] != b"\xff\xd8":
+                del buf[:1]
+                continue
+            total_len = 16 + byte_len
+            if len(buf) < total_len:
+                break
+            raw_px = bytes(buf[16:total_len])
+            del buf[:total_len]
+            yield w, h, fmt, raw_px
+
+
+def _stream_raw1_to_state(url: str, loop: asyncio.AbstractEventLoop, expected_ip: str | None = None) -> bool:
+    """Continuously pull RAW1 frames from :81/raw and push browser images into backend state."""
+    got_any = False
+    n = 0
+    with urllib.request.urlopen(url, timeout=5) as resp:
+        try:
+            raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+            sock = getattr(raw_sock, "_sock", None)
+            if sock is not None:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 131072)
+        except Exception:
+            pass
+        for w, h, fmt, raw_px in _iter_raw1_frames(resp):
+            if expected_ip and (devs["cam"]["ws"] is None or devs["cam"].get("ip") != expected_ip):
+                break
+            img_bytes = _rgb565_to_browser_image(raw_px, w, h, fmt)
+            got_any = True
+            loop.call_soon_threadsafe(_set_cam_frame, img_bytes)
+    return got_any
+
+
 def _fetch_jpeg_from_url(url: str) -> bytes | None:
-    """Fetch one JPEG frame from either a single-frame (/capture) or MJPEG (/stream) endpoint."""
+    """Fetch one validated frame from /capture (JPEG/BMP/PNG/RAW1) or MJPEG /stream."""
     with urllib.request.urlopen(url, timeout=3) as r:
         ctype = (r.headers.get("Content-Type") or "").lower()
         if "multipart/x-mixed-replace" not in ctype:
-            return r.read()
+            raw = r.read()
+            if raw.startswith(b"RAW1"):
+                for w, h, fmt, px in _iter_raw1_frames(type("_Mem", (), {"read": lambda _s, _n=65536, d=[raw]: d.pop(0) if d else b""})()):
+                    return _rgb565_to_browser_image(px, w, h, fmt)
+                return None
+            return raw if _is_valid_image_bytes(raw) else None
         buf = bytearray()
         for _ in range(64):
             chunk = r.read(4096)
@@ -2244,36 +3944,115 @@ def _fetch_jpeg_from_url(url: str) -> bytes | None:
             if start != -1:
                 end = buf.find(b"\xff\xd9", start + 2)
                 if end != -1:
-                    return bytes(buf[start : end + 2])
+                    frame = bytes(buf[start : end + 2])
+                    return frame if _is_valid_image_bytes(frame) else None
             if len(buf) > 512 * 1024:
                 break
     return None
 
 
 async def cam_loop():
+    raw_mode_detected = False
     n = 0
     while True:
-        await asyncio.sleep(CAM_S)
         ip = devs["cam"]["ip"]
-        if ip and devs["cam"]["ws"] is not None:
+        cam_online = bool(ip and devs["cam"]["ws"] is not None)
+        cam_data = devs["cam"].get("data") or {}
+
+        if cam_online and (raw_mode_detected or cam_data.get("stream") == "raw1"):
+            raw_port = int(cam_data.get("raw_port") or 81)
+            raw_path = str(cam_data.get("raw_path") or "/raw")
+            if not raw_path.startswith("/"):
+                raw_path = "/" + raw_path
+            raw_url = f"http://{ip}:{raw_port}{raw_path}"
+            loop = asyncio.get_running_loop()
+            try:
+                await asyncio.to_thread(_stream_raw1_to_state, raw_url, loop, ip)
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+            continue
+
+        if CAMERA_STREAM_URL and CAMERA_STREAM_URL.rstrip("/").endswith("/raw"):
+            loop = asyncio.get_running_loop()
+            try:
+                await asyncio.to_thread(_stream_raw1_to_state, CAMERA_STREAM_URL, loop, None)
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+            continue
+
+        await asyncio.sleep(CAM_S)
+        if cam_online:
             src_url = f"http://{ip}/capture"
         elif CAMERA_STREAM_URL:
             src_url = CAMERA_STREAM_URL
         else:
+            raw_mode_detected = False
             continue
+
+        got_frame = False
         try:
-            jpg = await asyncio.to_thread(_fetch_jpeg_from_url, src_url)
-            if jpg:
-                state["jpg"] = jpg
-                state["jpg_t"] = time.time()
-            else:
-                continue
+            img = await asyncio.to_thread(_fetch_jpeg_from_url, src_url)
+            if img:
+                _set_cam_frame(img)
+                got_frame = True
         except Exception:
+            img = None
+
+        # Auto-detect :81/raw when legacy /capture endpoint is absent or fails
+        if not got_frame and cam_online and src_url.endswith("/capture"):
+            raw_url = f"http://{ip}:81/raw"
+            loop = asyncio.get_running_loop()
+            try:
+                if await asyncio.to_thread(_stream_raw1_to_state, raw_url, loop, ip):
+                    raw_mode_detected = True
+            except Exception:
+                pass
             continue
-        n += 1
-        if n % 10 == 0 and devs["cam"]["ws"] is not None:
-            pending.append(("vision_snapshots", dict(device_id=UNIT, fps=int(devs["cam"]["data"].get("fps", 0)),
-                                                     person_detected=False, confidence=0.0, hazard_score=hazard())))
+
+        if got_frame:
+            n += 1
+
+
+async def vision_detector_loop():
+    """Run YOLOv8n-pose person detection asynchronously on the latest camera frame without blocking FPS."""
+    global _vision_wake, _vision_wake_loop
+    wake = asyncio.Event()
+    _vision_wake = wake
+    _vision_wake_loop = asyncio.get_running_loop()
+    last_frame_t = 0.0
+    last_run_mono = 0.0
+    loaded = await asyncio.to_thread(person_detector.ensure_loaded)
+    vision_state["model_loaded"] = loaded
+    vision_state["error"] = person_detector.load_error
+
+    while True:
+        try:
+            wake.clear()
+            frame = state.get("jpg")
+            frame_t = float(state.get("jpg_t") or 0.0)
+            if frame and frame_t != last_frame_t:
+                gap = time.monotonic() - last_run_mono
+                if gap < PERSON_DETECT_INTERVAL_S:
+                    await asyncio.sleep(PERSON_DETECT_INTERVAL_S - gap)
+                    frame = state.get("jpg")
+                    frame_t = float(state.get("jpg_t") or 0.0)
+                if frame and frame_t != last_frame_t:
+                    last_frame_t = frame_t
+                    last_run_mono = time.monotonic()
+                    res = await asyncio.to_thread(person_detector.detect, frame)
+                    _apply_vision_detection(res, frame)
+                    continue
+            await asyncio.wait_for(wake.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            vision_state["error"] = f"{type(exc).__name__}: {exc}"
+            print("[vision]", type(exc).__name__, exc)
+            await asyncio.sleep(0.5)
 
 
 async def _ensure_db_schema(c):
@@ -2284,6 +4063,21 @@ async def _ensure_db_schema(c):
             ADD COLUMN IF NOT EXISTS servo_angle INT DEFAULT 90,
             ADD COLUMN IF NOT EXISTS stop_cm INT DEFAULT 20;
     """)
+    await c.execute("""
+        CREATE TABLE IF NOT EXISTS public.vision_snapshots (
+            id               BIGSERIAL PRIMARY KEY,
+            captured_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            device_id        TEXT        NOT NULL,
+            fps              INT,
+            person_detected  BOOLEAN     NOT NULL DEFAULT FALSE,
+            confidence       FLOAT       DEFAULT 0.0,
+            hazard_score     INT         DEFAULT 0,
+            image_data       BYTEA,
+            image_url        TEXT,
+            image_size_bytes INT
+        );
+    """)
+    await c.execute("CREATE INDEX IF NOT EXISTS idx_vision_device_time ON public.vision_snapshots (device_id, captured_at DESC);")
     await c.execute("""
         CREATE TABLE IF NOT EXISTS public.vehicle_sessions (
             id                BIGSERIAL PRIMARY KEY,
@@ -2399,10 +4193,18 @@ async def _sync_sessions_to_pg(c):
 
 
 async def db_writer():
+    global _db_wake, _db_wake_loop
+    wake = asyncio.Event()
+    _db_wake = wake
+    _db_wake_loop = asyncio.get_running_loop()
     last_nodes = 0
     last_count = 0
     while True:
-        await asyncio.sleep(2)
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+        wake.clear()
         if not DB_URL: continue
         try:
             if db["pool"] is None:
@@ -2410,6 +4212,7 @@ async def db_writer():
             async with db["pool"].acquire() as c:
                 await _ensure_db_schema(c)
                 batch = [pending.popleft() for _ in range(min(300, len(pending)))]
+                person_rows = sum(1 for t, row in batch if t == "vision_snapshots" and row.get("person_detected"))
                 try:
                     groups = {}
                     for t, row in batch:
@@ -2419,6 +4222,9 @@ async def db_writer():
                         await c.executemany(f"INSERT INTO public.{t} ({','.join(cols)}) VALUES ({ph})", rows)
                 except Exception:
                     pending.extendleft(reversed(batch)); raise
+                if person_rows > 0:
+                    vision_state["last_db_committed_at"] = time.time()
+                    vision_state["db_synced_count"] = int(vision_state.get("db_synced_count") or 0) + person_rows
                 await _sync_sessions_to_pg(c)
                 if time.time() - last_nodes > 5:
                     last_nodes = time.time()
@@ -2441,8 +4247,14 @@ async def db_writer():
 
 @app.on_event("startup")
 async def startup():
+    global _vision_wake, _vision_wake_loop, _db_wake, _db_wake_loop
+    loop = asyncio.get_running_loop()
+    _vision_wake = asyncio.Event()
+    _vision_wake_loop = loop
+    _db_wake = asyncio.Event()
+    _db_wake_loop = loop
     _init_sqlite()
-    for f in (logger, watchdog, cam_loop, db_writer): asyncio.create_task(f())
+    for f in (logger, watchdog, cam_loop, vision_detector_loop, db_writer): asyncio.create_task(f())
     print("[aegis] dashboard: http://localhost:8000   ESPs -> ws://<this-laptop-ip>:8000/ws/<id>")
 
 

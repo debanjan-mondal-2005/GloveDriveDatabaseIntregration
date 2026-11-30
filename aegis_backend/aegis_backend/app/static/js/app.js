@@ -14,6 +14,7 @@
         analytics: 'Sensor Analytics',
         safety: 'Safety & Alerts',
         device: 'Device Information',
+        agent: 'Aegis AI Agent',
     };
 
     const DEFAULT_NODES = [
@@ -79,6 +80,12 @@
         near: false,
     };
     const _ctrlDragging = { speedA: false, speedB: false, servo: false, stopCm: false };
+    const _ctrlHold = {
+        speedA: { target: null, until: 0 },
+        speedB: { target: null, until: 0 },
+        servo: { target: null, until: 0 },
+        stopCm: { target: null, until: 0 },
+    };
 
     document.addEventListener('DOMContentLoaded', () => {
         _initNavigation();
@@ -87,6 +94,7 @@
         _initControls();
         _initLocationMap();
         _initSessionHistory();
+        _initAgentView();
         _initInteractiveEffects();
         _initAuth();
 
@@ -170,6 +178,9 @@
             }
         } else if (target === 'device') {
             _loadSessionHistory();
+        } else if (target === 'agent') {
+            _refreshAgentInfo();
+            _refreshAgentNodes();
         } else if (target === 'overview') {
             setTimeout(_invalidateLocMapSize, 60);
         }
@@ -1390,14 +1401,44 @@
 
         [speedA, speedB, servoInput, stopCmInput].forEach(_setSliderFill);
 
+        function markPending(key, target = null, holdMs = 1800) {
+            const slot = _ctrlHold[key];
+            if (!slot) return;
+            slot.target = target;
+            slot.until = Date.now() + holdMs;
+        }
+
         function bindDrag(el, key) {
             if (!el) return;
-            const start = () => { _ctrlDragging[key] = true; };
-            const end = () => { _ctrlDragging[key] = false; };
+            const start = () => {
+                _ctrlDragging[key] = true;
+                if (syncChk && syncChk.checked) {
+                    if (key === 'speedA') _ctrlDragging.speedB = true;
+                    else if (key === 'speedB') _ctrlDragging.speedA = true;
+                }
+            };
+            const end = () => {
+                if (_ctrlDragging[key]) {
+                    _ctrlDragging[key] = false;
+                    markPending(key, null, 700);
+                    if (syncChk && syncChk.checked && (key === 'speedA' || key === 'speedB')) {
+                        _ctrlDragging.speedA = false;
+                        _ctrlDragging.speedB = false;
+                        markPending(key === 'speedA' ? 'speedB' : 'speedA', null, 700);
+                    }
+                }
+            };
             el.addEventListener('pointerdown', start);
             el.addEventListener('touchstart', start, { passive: true });
+            el.addEventListener('keydown', () => {
+                markPending(key, null, 900);
+                if (syncChk && syncChk.checked && (key === 'speedA' || key === 'speedB')) {
+                    markPending(key === 'speedA' ? 'speedB' : 'speedA', null, 900);
+                }
+            });
             el.addEventListener('blur', end);
             window.addEventListener('pointerup', end);
+            window.addEventListener('pointercancel', end);
             window.addEventListener('touchend', end, { passive: true });
         }
 
@@ -1428,19 +1469,29 @@
             }
             const a = Number(speedA.value);
             const b = Number(speedB.value);
+            markPending('speedA', a, 2000);
+            markPending('speedB', b, 2000);
             _sendHardwareCommand({ cmd: 'config', speedA: a, speedB: b }, `Speed ${a}% / ${b}%`);
         };
 
         if (speedA) {
             speedA.addEventListener('input', () => {
-                if (syncChk && syncChk.checked && speedB) speedB.value = speedA.value;
+                markPending('speedA', null, 800);
+                if (syncChk && syncChk.checked && speedB) {
+                    speedB.value = speedA.value;
+                    markPending('speedB', null, 800);
+                }
                 updateSpeedReadouts();
             });
             speedA.addEventListener('change', commitSpeeds);
         }
         if (speedB) {
             speedB.addEventListener('input', () => {
-                if (syncChk && syncChk.checked && speedA) speedA.value = speedB.value;
+                markPending('speedB', null, 800);
+                if (syncChk && syncChk.checked && speedA) {
+                    speedA.value = speedB.value;
+                    markPending('speedA', null, 800);
+                }
                 updateSpeedReadouts();
             });
             speedB.addEventListener('change', commitSpeeds);
@@ -1473,11 +1524,13 @@
 
         const commitServo = (angle) => {
             _ctrlDragging.servo = false;
+            markPending('servo', angle, 2000);
             _sendHardwareCommand({ cmd: 'servo', angle }, `Servo ${angle}°`);
         };
 
         if (servoInput) {
             servoInput.addEventListener('input', () => {
+                markPending('servo', null, 800);
                 _setSliderFill(servoInput);
                 previewServo(Number(servoInput.value));
             });
@@ -1497,6 +1550,8 @@
         if (servoSweep) {
             servoSweep.addEventListener('click', () => {
                 _ctrlDragging.servo = false;
+                _ctrlHold.servo.until = 0;
+                _ctrlHold.servo.target = null;
                 _setText('ctrl-servo-mode', 'SWEEP');
                 _sendHardwareCommand({ cmd: 'servo', mode: 'sweep' }, 'Servo Auto Sweep');
             });
@@ -1512,11 +1567,13 @@
 
         const commitRange = (cm) => {
             _ctrlDragging.stopCm = false;
+            markPending('stopCm', cm, 2000);
             _sendHardwareCommand({ cmd: 'config', stop_cm: cm }, `Stop Range ${cm} cm`);
         };
 
         if (stopCmInput) {
             stopCmInput.addEventListener('input', () => {
+                markPending('stopCm', null, 800);
                 _setSliderFill(stopCmInput);
                 previewRange(Number(stopCmInput.value));
             });
@@ -1565,17 +1622,35 @@
 
         if (!online) return;
 
-        if (speedA && !_ctrlDragging.speedA && mainData.speedA != null) {
+        const shouldSkipSync = (key, incomingVal) => {
+            if (_ctrlDragging[key]) return true;
+            const syncOn = document.getElementById('ctrl-speed-sync')?.checked;
+            if (syncOn && (key === 'speedA' || key === 'speedB') && (_ctrlDragging.speedA || _ctrlDragging.speedB)) {
+                return true;
+            }
+            const hold = _ctrlHold[key];
+            if (hold && Date.now() < hold.until) {
+                if (hold.target !== null && incomingVal === hold.target) {
+                    hold.until = 0;
+                    hold.target = null;
+                    return false;
+                }
+                return true;
+            }
+            return false;
+        };
+
+        if (speedA && mainData.speedA != null) {
             const a = _clampPct(mainData.speedA);
-            if (a !== null) {
+            if (a !== null && !shouldSkipSync('speedA', a) && Number(speedA.value) !== a) {
                 speedA.value = String(a);
                 _setText('ctrl-speed-a-val', `${a}%`);
                 _setSliderFill(speedA);
             }
         }
-        if (speedB && !_ctrlDragging.speedB && mainData.speedB != null) {
+        if (speedB && mainData.speedB != null) {
             const b = _clampPct(mainData.speedB);
-            if (b !== null) {
+            if (b !== null && !shouldSkipSync('speedB', b) && Number(speedB.value) !== b) {
                 speedB.value = String(b);
                 _setText('ctrl-speed-b-val', `${b}%`);
                 _setSliderFill(speedB);
@@ -1583,23 +1658,27 @@
         }
 
         const servoInput = document.getElementById('ctrl-servo-angle');
-        if (servoInput && !_ctrlDragging.servo && mainData.servo != null) {
+        if (servoInput && mainData.servo != null) {
             const ang = Math.max(0, Math.min(180, Math.round(Number(mainData.servo))));
-            servoInput.value = String(ang);
-            _setText('ctrl-servo-val', `${ang}°`);
-            _setSliderFill(servoInput);
+            if (!shouldSkipSync('servo', ang) && Number(servoInput.value) !== ang) {
+                servoInput.value = String(ang);
+                _setText('ctrl-servo-val', `${ang}°`);
+                _setSliderFill(servoInput);
+            }
         }
-        if (mainData.servo_mode) {
+        if (mainData.servo_mode && !(_ctrlHold.servo.until > Date.now())) {
             _setText('ctrl-servo-mode', String(mainData.servo_mode).toUpperCase());
         }
 
         const stopCmInput = document.getElementById('ctrl-stop-cm');
-        if (stopCmInput && !_ctrlDragging.stopCm && mainData.stop_cm != null) {
+        if (stopCmInput && mainData.stop_cm != null) {
             const cm = Math.max(5, Math.min(100, Math.round(Number(mainData.stop_cm))));
-            stopCmInput.value = String(cm);
-            _setText('ctrl-stop-cm-val', `${cm} cm`);
-            _setText('ctrl-warn-cm-val', `Warn Zone: ≤ ${cm + 40} cm`);
-            _setSliderFill(stopCmInput);
+            if (!shouldSkipSync('stopCm', cm) && Number(stopCmInput.value) !== cm) {
+                stopCmInput.value = String(cm);
+                _setText('ctrl-stop-cm-val', `${cm} cm`);
+                _setText('ctrl-warn-cm-val', `Warn Zone: ≤ ${cm + 40} cm`);
+                _setSliderFill(stopCmInput);
+            }
         }
     }
 
@@ -2875,5 +2954,457 @@
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;');
+    }
+
+    /* ── Aegis AI Agent View ─────────────────────────────────── */
+    let _agentMeta = null;
+    let _agentAudio = null;
+    let _agentStagedTune = null;
+    const _agentSeqSteps = [
+        { dir: 'F', seconds: 2 },
+        { dir: 'R', seconds: 2 },
+    ];
+
+    function _initAgentView() {
+        const form = document.getElementById('agent-chat-form');
+        const input = document.getElementById('agent-chat-input');
+        const clearBtn = document.getElementById('agent-clear-btn');
+        const stopBtn = document.getElementById('agent-stop-btn');
+        const micBtn = document.getElementById('agent-mic-btn');
+        const confirmYes = document.getElementById('agent-confirm-yes');
+        const confirmNo = document.getElementById('agent-confirm-no');
+
+        if (form && input) {
+            form.addEventListener('submit', e => {
+                e.preventDefault();
+                const txt = input.value.trim();
+                if (!txt) return;
+                input.value = '';
+                _sendAgentMessage(txt);
+            });
+        }
+
+        document.querySelectorAll('#agent-quick-prompts .agent-chip').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const p = btn.dataset.prompt || '';
+                if (p) _sendAgentMessage(p);
+            });
+        });
+
+        if (clearBtn) {
+            clearBtn.addEventListener('click', async () => {
+                try { await API.agentReset(); } catch (_) {}
+                const log = document.getElementById('agent-chat-log');
+                if (log) log.innerHTML = '';
+                _setConfirmBanner(null);
+                _appendAgentBubble('bot', 'Fresh slate! Ask me anything or tell me where to roll.', []);
+            });
+        }
+
+        if (stopBtn) {
+            stopBtn.addEventListener('click', () => _triggerAgentStop());
+        }
+
+        if (confirmYes) {
+            confirmYes.addEventListener('click', () => _sendAgentMessage('yes, confirm'));
+        }
+        if (confirmNo) {
+            confirmNo.addEventListener('click', () => _sendAgentMessage('no, never mind'));
+        }
+
+        if (micBtn) {
+            _initAgentBrowserMic(micBtn, input);
+        }
+
+        _initAgentSequenceBuilder();
+        _initAgentTuningCard();
+        _initAgentDbExplorer();
+
+        const refreshNodesBtn = document.getElementById('agent-nodes-refresh');
+        if (refreshNodesBtn) {
+            refreshNodesBtn.addEventListener('click', _refreshAgentNodes);
+        }
+    }
+
+    async function _refreshAgentInfo() {
+        try {
+            const info = await API.agentInfo();
+            _agentMeta = info;
+            if (info.gemini_configured) {
+                _setBadge('agent-brain-badge', 'badge-success', `BRAIN: ${info.gemini_model}`);
+            } else {
+                _setBadge('agent-brain-badge', 'badge-warning', 'BRAIN: UNCONFIGURED');
+            }
+            if (info.elevenlabs_configured) {
+                _setBadge('agent-tts-badge', 'badge-info', 'VOICE: ELEVENLABS (F)');
+            } else {
+                _setBadge('agent-tts-badge', 'badge-neutral', 'VOICE: FEMALE FALLBACK');
+            }
+        } catch (_) {
+            _setBadge('agent-brain-badge', 'badge-danger', 'BRAIN: OFFLINE');
+        }
+    }
+
+    async function _refreshAgentNodes() {
+        const grid = document.getElementById('agent-nodes-grid');
+        const sonarEl = document.getElementById('agent-sonar-summary');
+        if (!grid) return;
+        try {
+            const st = await API.voiceStatus('all');
+            const nodes = st.nodes || {};
+            const order = ['main', 'glove', 'cam'];
+            grid.innerHTML = order.map(k => {
+                const n = nodes[k] || { title: k, status: 'OFFLINE', online: false };
+                const badgeCls = n.online ? 'badge-success' : (n.status === 'SILENT' ? 'badge-warning' : 'badge-danger');
+                const sub = k === 'glove' && n.esp_now_linked && !n.online
+                    ? 'ESP-NOW LINK'
+                    : (n.ip || n.proto || '--');
+                return `
+                    <div class="agent-node-box ${n.online ? 'online' : ''}">
+                        <div class="text-xs font-semibold text-primary">${_esc(n.title)}</div>
+                        <div><span class="status-badge ${badgeCls}">${_esc(n.status)}</span></div>
+                        <div class="text-xs text-muted font-mono">${_esc(sub)}</div>
+                    </div>`;
+            }).join('');
+            if (sonarEl) {
+                const d = st.distance || {};
+                if (d.ok) {
+                    const distTxt = d.distance_cm >= 999 ? 'CLEAR (>250 cm)' : `${d.distance_cm} cm`;
+                    const blkTxt = d.blocked ? ' · BLOCKED' : '';
+                    sonarEl.textContent = `SONAR: ${distTxt} · STOP THRESHOLD: ${d.stop_cm ?? '--'} cm${blkTxt}`;
+                } else {
+                    sonarEl.textContent = 'SONAR: Telemetry offline or stale (>5s)';
+                }
+            }
+        } catch (err) {
+            if (sonarEl) sonarEl.textContent = `Status error: ${err.message}`;
+        }
+    }
+
+    function _setConfirmBanner(pending) {
+        const banner = document.getElementById('agent-confirm-banner');
+        const summary = document.getElementById('agent-confirm-summary');
+        if (!banner || !summary) return;
+        if (pending && pending.summary) {
+            summary.textContent = `Set ${pending.summary}?`;
+            banner.classList.remove('hidden');
+        } else {
+            banner.classList.add('hidden');
+        }
+    }
+
+    function _appendAgentBubble(role, text, toolResults = []) {
+        const log = document.getElementById('agent-chat-log');
+        if (!log) return;
+        const wrap = document.createElement('div');
+        wrap.className = `agent-msg ${role === 'user' ? 'agent-msg-user' : 'agent-msg-bot'}`;
+
+        const toolsHtml = (toolResults || []).map(tr => {
+            const ok = tr.result && tr.result.ok !== false;
+            return `<span class="agent-tool-pill ${ok ? '' : 'err'}">${_esc(tr.name)}</span>`;
+        }).join('');
+
+        wrap.innerHTML = `
+            <div class="agent-msg-meta">
+                <span class="font-semibold ${role === 'user' ? 'text-primary' : 'text-cyan'}">${role === 'user' ? 'DRIVER' : 'AEGIS'}</span>
+                <span>
+                    ${role === 'bot' ? '<button type="button" class="agent-replay-btn" title="Replay voice">▶ Speak</button>' : ''}
+                </span>
+            </div>
+            <div class="agent-msg-body">${_esc(text)}</div>
+            ${toolsHtml ? `<div class="agent-msg-tools">${toolsHtml}</div>` : ''}`;
+
+        const replayBtn = wrap.querySelector('.agent-replay-btn');
+        if (replayBtn) {
+            replayBtn.addEventListener('click', () => _speakAgentReply(text));
+        }
+        log.appendChild(wrap);
+        log.scrollTop = log.scrollHeight;
+    }
+
+    async function _sendAgentMessage(text) {
+        const sendBtn = document.getElementById('agent-send-btn');
+        _appendAgentBubble('user', text);
+        if (sendBtn) sendBtn.disabled = true;
+        try {
+            const res = await API.agentChat(text);
+            const reply = res.reply || "I didn't catch that.";
+            _appendAgentBubble('bot', reply, res.tool_results || []);
+            _setConfirmBanner(res.pending_settings || null);
+            const speakChk = document.getElementById('agent-speak-toggle');
+            if (!speakChk || speakChk.checked) {
+                _speakAgentReply(reply);
+            }
+            _refreshAgentNodes();
+        } catch (err) {
+            _appendAgentBubble('bot', `Error: ${err.message || 'Could not reach Aegis backend.'}`, []);
+        } finally {
+            if (sendBtn) sendBtn.disabled = false;
+        }
+    }
+
+    async function _triggerAgentStop() {
+        try {
+            const res = await API.voiceStop();
+            const reply = res.spoken_reply || 'Stopped.';
+            _appendAgentBubble('bot', reply, [{ name: 'stop_car', result: res }]);
+            _setConfirmBanner(null);
+            const speakChk = document.getElementById('agent-speak-toggle');
+            if (!speakChk || speakChk.checked) _speakAgentReply(reply);
+        } catch (err) {
+            _appendAgentBubble('bot', `Stop error: ${err.message}`, []);
+        }
+    }
+
+    async function _speakAgentReply(text) {
+        const msg = (text || '').trim();
+        if (!msg) return;
+        if (_agentAudio) {
+            try { _agentAudio.pause(); } catch (_) {}
+            _agentAudio = null;
+        }
+        if ('speechSynthesis' in window) {
+            try { window.speechSynthesis.cancel(); } catch (_) {}
+        }
+
+        if (_agentMeta && _agentMeta.elevenlabs_configured) {
+            try {
+                const blob = await API.voiceTtsAudio(msg);
+                if (blob) {
+                    const url = URL.createObjectURL(blob);
+                    const audio = new Audio(url);
+                    _agentAudio = audio;
+                    audio.onended = () => URL.revokeObjectURL(url);
+                    audio.onerror = () => URL.revokeObjectURL(url);
+                    await audio.play();
+                    return;
+                }
+            } catch (_) {
+                // Fall through to female browser SpeechSynthesis
+            }
+        }
+
+        if ('speechSynthesis' in window) {
+            const utt = new SpeechSynthesisUtterance(msg);
+            const voices = window.speechSynthesis.getVoices() || [];
+            const fem = voices.find(v => /zira|hazel|samantha|aria|jenny|female|google us english/i.test(v.name));
+            if (fem) utt.voice = fem;
+            utt.pitch = 1.08;
+            utt.rate = 1.02;
+            window.speechSynthesis.speak(utt);
+        }
+    }
+
+    function _initAgentBrowserMic(micBtn, input) {
+        const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRec) {
+            micBtn.title = 'Browser SpeechRecognition unavailable (type below or use Terminal 3 Whisper PTT)';
+            micBtn.addEventListener('click', () => {
+                _appendAgentBubble('bot', 'Browser mic dictation is not supported in this browser; type your message or use Terminal 3 Space-bar PTT!', []);
+            });
+            return;
+        }
+        let activeRec = null;
+        micBtn.addEventListener('click', () => {
+            if (activeRec) {
+                try { activeRec.stop(); } catch (_) {}
+                return;
+            }
+            const rec = new SpeechRec();
+            rec.lang = 'en-US';
+            rec.interimResults = false;
+            rec.maxAlternatives = 1;
+            activeRec = rec;
+            micBtn.classList.add('listening');
+            rec.onresult = ev => {
+                const transcript = ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
+                if (transcript && input) {
+                    input.value = transcript;
+                    _sendAgentMessage(transcript);
+                    input.value = '';
+                }
+            };
+            rec.onerror = () => {
+                micBtn.classList.remove('listening');
+                activeRec = null;
+            };
+            rec.onend = () => {
+                micBtn.classList.remove('listening');
+                activeRec = null;
+            };
+            rec.start();
+        });
+    }
+
+    function _initAgentSequenceBuilder() {
+        const listEl = document.getElementById('agent-seq-list');
+        const addBtn = document.getElementById('agent-seq-add');
+        const runBtn = document.getElementById('agent-seq-run');
+        const stopBtn = document.getElementById('agent-seq-stop');
+        const fb = document.getElementById('agent-seq-feedback');
+
+        function renderRows() {
+            if (!listEl) return;
+            listEl.innerHTML = _agentSeqSteps.map((s, idx) => `
+                <div class="agent-seq-row" data-idx="${idx}">
+                    <span class="text-xs text-muted font-mono">${idx + 1}.</span>
+                    <select class="seq-dir">
+                        <option value="F" ${s.dir === 'F' ? 'selected' : ''}>Forward (F)</option>
+                        <option value="B" ${s.dir === 'B' ? 'selected' : ''}>Backward (B)</option>
+                        <option value="L" ${s.dir === 'L' ? 'selected' : ''}>Turn Left (L)</option>
+                        <option value="R" ${s.dir === 'R' ? 'selected' : ''}>Turn Right (R)</option>
+                        <option value="S" ${s.dir === 'S' ? 'selected' : ''}>Stop (S)</option>
+                    </select>
+                    <input class="seq-sec font-mono" type="number" min="0.2" max="10" step="0.5" value="${Number(s.seconds)}">
+                    <button type="button" class="btn-outline-sm seq-del" title="Remove">×</button>
+                </div>`).join('');
+
+            listEl.querySelectorAll('.agent-seq-row').forEach(row => {
+                const idx = Number(row.dataset.idx);
+                row.querySelector('.seq-dir').addEventListener('change', e => {
+                    _agentSeqSteps[idx].dir = e.target.value;
+                });
+                row.querySelector('.seq-sec').addEventListener('change', e => {
+                    _agentSeqSteps[idx].seconds = Math.max(0.2, Math.min(10, Number(e.target.value) || 2));
+                });
+                row.querySelector('.seq-del').addEventListener('click', () => {
+                    if (_agentSeqSteps.length > 1) {
+                        _agentSeqSteps.splice(idx, 1);
+                        renderRows();
+                    }
+                });
+            });
+        }
+
+        renderRows();
+        if (addBtn) {
+            addBtn.addEventListener('click', () => {
+                if (_agentSeqSteps.length >= 5) {
+                    if (fb) fb.textContent = 'Maximum 5 steps per sequence.';
+                    return;
+                }
+                _agentSeqSteps.push({ dir: 'F', seconds: 2 });
+                renderRows();
+            });
+        }
+        if (runBtn) {
+            runBtn.addEventListener('click', async () => {
+                try {
+                    const res = await API.voiceDriveSequence(_agentSeqSteps);
+                    if (fb) fb.textContent = res.spoken_reply || '';
+                    _appendAgentBubble('bot', res.spoken_reply || 'Sequence updated.', [{ name: 'drive_sequence', result: res }]);
+                    const speakChk = document.getElementById('agent-speak-toggle');
+                    if ((!speakChk || speakChk.checked) && res.spoken_reply) _speakAgentReply(res.spoken_reply);
+                } catch (err) {
+                    if (fb) fb.textContent = err.message;
+                }
+            });
+        }
+        if (stopBtn) {
+            stopBtn.addEventListener('click', _triggerAgentStop);
+        }
+    }
+
+    function _initAgentTuningCard() {
+        const stageBtn = document.getElementById('agent-tune-stage');
+        const clearBtn = document.getElementById('agent-tune-clear');
+        const fb = document.getElementById('agent-tune-feedback');
+        const spdEl = document.getElementById('agent-tune-speed');
+        const srvEl = document.getElementById('agent-tune-servo');
+        const modeEl = document.getElementById('agent-tune-mode');
+        const stpEl = document.getElementById('agent-tune-stopcm');
+
+        function resetInputs() {
+            if (spdEl) spdEl.value = '';
+            if (srvEl) srvEl.value = '';
+            if (modeEl) modeEl.value = '';
+            if (stpEl) stpEl.value = '';
+            _agentStagedTune = null;
+            if (fb) fb.textContent = '';
+        }
+
+        if (clearBtn) clearBtn.addEventListener('click', resetInputs);
+
+        if (stageBtn) {
+            stageBtn.addEventListener('click', async () => {
+                const payload = { confirmed: false };
+                if (spdEl && spdEl.value !== '') payload.speed = Number(spdEl.value);
+                if (srvEl && srvEl.value !== '') payload.servo_angle = Number(srvEl.value);
+                if (modeEl && modeEl.value === 'sweep') payload.servo_mode = 'sweep';
+                if (stpEl && stpEl.value !== '') payload.stop_cm = Number(stpEl.value);
+
+                try {
+                    const res = await API.voiceSettings(payload);
+                    if (!res.ok) {
+                        if (fb) fb.textContent = res.spoken_reply || 'Invalid settings.';
+                        return;
+                    }
+                    _agentStagedTune = payload;
+                    if (fb) {
+                        fb.innerHTML = `${_esc(res.spoken_reply)} <button type="button" id="agent-tune-apply-now" class="btn-primary-sm" style="margin-left:6px;">Confirm &amp; Apply</button>`;
+                        const applyBtn = document.getElementById('agent-tune-apply-now');
+                        if (applyBtn) {
+                            applyBtn.addEventListener('click', async () => {
+                                if (!_agentStagedTune) return;
+                                const applied = await API.voiceSettings({ ..._agentStagedTune, confirmed: true });
+                                _agentStagedTune = null;
+                                if (fb) fb.textContent = applied.spoken_reply || 'Applied.';
+                                _appendAgentBubble('bot', applied.spoken_reply || 'Settings applied.', [{ name: 'apply_settings', result: applied }]);
+                                const speakChk = document.getElementById('agent-speak-toggle');
+                                if ((!speakChk || speakChk.checked) && applied.spoken_reply) _speakAgentReply(applied.spoken_reply);
+                            });
+                        }
+                    }
+                } catch (err) {
+                    if (fb) fb.textContent = err.message;
+                }
+            });
+        }
+    }
+
+    function _initAgentDbExplorer() {
+        const sqlInput = document.getElementById('agent-db-sql');
+        const runBtn = document.getElementById('agent-db-run');
+        const metaEl = document.getElementById('agent-db-meta');
+        const resEl = document.getElementById('agent-db-results');
+
+        async function runQuery(sql) {
+            if (!sql || !resEl) return;
+            if (metaEl) metaEl.textContent = 'Running read-only query...';
+            try {
+                const res = await API.voiceDbQuery(sql);
+                if (!res.ok) {
+                    if (metaEl) metaEl.textContent = res.error || res.spoken_reply || 'Query rejected.';
+                    resEl.innerHTML = '';
+                    return;
+                }
+                const rows = res.rows || [];
+                if (metaEl) metaEl.textContent = `${rows.length} row(s) returned${res.truncated ? ' (capped at 25)' : ''}.`;
+                if (!rows.length) {
+                    resEl.innerHTML = '<div class="text-xs text-muted" style="padding:8px;">No matching records found.</div>';
+                    return;
+                }
+                const cols = Object.keys(rows[0]);
+                resEl.innerHTML = `
+                    <table class="telemetry-table">
+                        <thead><tr>${cols.map(c => `<th>${_esc(c)}</th>`).join('')}</tr></thead>
+                        <tbody>
+                            ${rows.map(r => `<tr>${cols.map(c => `<td class="font-mono text-xs">${_esc(r[c] === null || r[c] === undefined ? 'null' : typeof r[c] === 'object' ? JSON.stringify(r[c]) : r[c])}</td>`).join('')}</tr>`).join('')}
+                        </tbody>
+                    </table>`;
+            } catch (err) {
+                if (metaEl) metaEl.textContent = err.message;
+            }
+        }
+
+        document.querySelectorAll('.agent-chip-sm[data-sql]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (sqlInput) sqlInput.value = btn.dataset.sql || '';
+                runQuery(btn.dataset.sql || '');
+            });
+        });
+        if (runBtn && sqlInput) {
+            runBtn.addEventListener('click', () => runQuery(sqlInput.value.trim()));
+        }
     }
 })();

@@ -25,8 +25,9 @@ const char*    DEVICE_ID = "main";
 #define WIFI_SCAN_BOOT_MS      2500UL  // initial scan shortly after connecting to hub
 #define WIFI_SCAN_MAX_APS      12      // strongest APs sent to hub for geolocation
 
-#define DEFAULT_STOP_CM  20
-#define BEEP_ZONE_CM     40
+#define DEFAULT_STOP_CM     20
+#define BEEP_ZONE_CM        40
+#define VOICE_DRIVE_MAX_MS  10000UL
 
 // ---------------- MOTOR PINS ----------------
 #define ENA 25
@@ -95,6 +96,15 @@ int  servoDir = 1;
 bool servoManual = false;
 int  servoTarget = 90;
 
+// Voice drive state (non-blocking, bounded by vdEndMs)
+bool          vdActive         = false;
+char          vdDir            = 'S';
+unsigned long vdEndMs          = 0;
+int           vdId             = 0;
+const char*   vdEndReason      = "";     // done|stopped|blocked|override|disconnect|refused_speed0
+bool          telemetryDirty   = false;
+volatile bool gloveNonStopSeen = false;
+
 // ---------------- MOTOR CONTROL ----------------
 void stopMotors() {
   digitalWrite(IN1, LOW); digitalWrite(IN2, LOW);
@@ -131,6 +141,19 @@ void applyMotors() {
   }
   analogWrite(ENA, map(speedA, 0, 100, 0, 255));
   analogWrite(ENB, map(speedB, 0, 100, 0, 255));
+}
+
+void endVoiceDrive(const char* reason, bool stopCar = true) {
+  vdActive = false;
+  vdDir = 'S';
+  vdEndMs = 0;
+  vdEndReason = reason;
+  if (stopCar) {
+    dirState = 'S';
+    stopMotors();
+  }
+  telemetryDirty = true;
+  Serial.printf("[VOICE] id=%d reason=%s\n", vdId, vdEndReason);
 }
 
 void fixDistances() {
@@ -184,6 +207,11 @@ void updateSensor() {
     if (distanceCm <= stopDist) nearCount = min(nearCount + 1, 5);
     else nearCount = 0;
     blocked = (nearCount >= 2);
+
+    // End active forward voice drive cleanly so clearing the path does not auto-resume
+    if (vdActive && vdDir == 'F' && (blocked || distanceCm <= stopDist)) {
+      endVoiceDrive("blocked", true);
+    }
 
     if (blocked != prevBlocked) {
       prevBlocked = blocked;
@@ -261,6 +289,7 @@ void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len)
     receivedCommand = p.cmd;
     lastPacketTime = millis();
     glovePackets++;
+    if (p.cmd != 'S') gloveNonStopSeen = true;
   }
 }
 
@@ -279,11 +308,49 @@ bool gloveLinkUp() {
   return lastPacketTime != 0 && millis() - lastPacketTime <= COMMUNICATION_TIMEOUT;
 }
 
+void voiceDriveLoop() {
+  if (!vdActive) return;
+  if (WiFi.status() != WL_CONNECTED || !ws.isConnected()) {
+    endVoiceDrive("disconnect", true);
+    return;
+  }
+  if (speedA <= 0 || speedB <= 0) {
+    endVoiceDrive("refused_speed0", true);
+    return;
+  }
+  if (vdDir == 'F' && (blocked || distanceCm <= stopDist)) {
+    endVoiceDrive("blocked", true);
+    return;
+  }
+  if ((long)(vdEndMs - millis()) <= 0) {
+    endVoiceDrive("done", true);
+    return;
+  }
+  if (dirState != vdDir) {
+    dirState = vdDir;
+    applyMotors();
+  }
+}
+
 void gloveLoop() {
   char command = receivedCommand;
   if (!gloveLinkUp()) command = 'S';          // link lost -> stop
 
-  if (command != previousCommand) {
+  bool nonStopEv = false;
+  if (gloveNonStopSeen) {
+    nonStopEv = true;
+    gloveNonStopSeen = false;
+  }
+
+  // Hand always wins: any non-S glove packet cancels voice drive immediately
+  if (vdActive && (command != 'S' || nonStopEv)) {
+    endVoiceDrive("override", command == 'S');
+    if (command != 'S') {
+      previousCommand = '\0';                 // force immediate hand take-over
+    }
+  }
+
+  if (!vdActive && command != previousCommand) {
     processCommand(command);
     previousCommand = command;
   }
@@ -291,7 +358,7 @@ void gloveLoop() {
 
 // ---------------- HUB LINK (WebSocket) ----------------
 void sendJson(JsonDocument& doc) {
-  char buf[640];
+  char buf[896];
   size_t n = serializeJson(doc, buf, sizeof(buf));
   ws.sendTXT((uint8_t*)buf, n);
 }
@@ -323,16 +390,64 @@ void handleHubMessage(uint8_t* payload, size_t length) {
     if (changed) {
       fixDistances();
       saveSettings();
-      applyMotors();
+      if (vdActive && (speedA <= 0 || speedB <= 0)) {
+        endVoiceDrive("stopped", true);
+      } else {
+        applyMotors();
+      }
       Serial.printf("[CONFIG] A=%d%% B=%d%% stop=%dcm\n", speedA, speedB, stopDist);
     }
+  }
+  else if (!strcmp(cmd, "drive")) {
+    const char* dirStr = doc["dir"] | "S";
+    char dir = dirStr[0];
+    if (dir != 'F' && dir != 'B' && dir != 'L' && dir != 'R' && dir != 'S') {
+      dir = 'S';
+    }
+    long rawMs = doc["ms"] | 0L;
+    long clampedMs = rawMs < 0 ? 0 : (rawMs > (long)VOICE_DRIVE_MAX_MS ? (long)VOICE_DRIVE_MAX_MS : rawMs);
+    int id = doc["id"] | 0;
+    vdId = id;
+
+    if (dir == 'S') {
+      endVoiceDrive("stopped", true);
+      return;
+    }
+    if (gloveLinkUp() && receivedCommand != 'S') {
+      endVoiceDrive("override", false);
+      return;
+    }
+    if (speedA <= 0 || speedB <= 0) {
+      endVoiceDrive("refused_speed0", true);
+      return;
+    }
+    if (dir == 'F' && (blocked || distanceCm <= stopDist)) {
+      endVoiceDrive("blocked", true);
+      return;
+    }
+    if (clampedMs <= 0) {
+      endVoiceDrive("done", true);
+      return;
+    }
+
+    vdActive = true;
+    vdDir = dir;
+    vdEndMs = millis() + (unsigned long)clampedMs;
+    vdEndReason = "";
+    dirState = dir;
+    applyMotors();
+    telemetryDirty = true;
+    Serial.printf("[VOICE] start id=%d dir=%c ms=%ld\n", vdId, vdDir, clampedMs);
   }
 }
 
 void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:    Serial.println("[HUB] connected"); break;
-    case WStype_DISCONNECTED: Serial.println("[HUB] disconnected"); break;
+    case WStype_DISCONNECTED:
+      Serial.println("[HUB] disconnected");
+      if (vdActive) endVoiceDrive("disconnect", true);
+      break;
     case WStype_TEXT:         handleHubMessage(payload, length); break;
     default: break;
   }
@@ -341,14 +456,19 @@ void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
 void sendTelemetry() {
   static unsigned long last = 0;
   static uint32_t seq = 0;
-  if (millis() - last < TELEMETRY_MS) return;
-  last = millis();
+  unsigned long now = millis();
+  if (!telemetryDirty && now - last < TELEMETRY_MS) return;
+  telemetryDirty = false;
+  last = now;
   if (!ws.isConnected()) return;
+
+  long remMs = vdActive ? (long)(vdEndMs - now) : 0;
+  if (remMs < 0) remMs = 0;
 
   JsonDocument doc;
   doc["device"] = DEVICE_ID;
   doc["seq"] = seq++;
-  doc["uptime_ms"] = millis();
+  doc["uptime_ms"] = now;
   doc["rssi"] = WiFi.RSSI();
   JsonObject d = doc["data"].to<JsonObject>();
   d["distance_cm"] = distanceCm;
@@ -366,6 +486,11 @@ void sendTelemetry() {
   d["stop_cm"] = stopDist;
   d["glove_link"] = gloveLinkUp();
   d["glove_packets"] = (uint32_t)glovePackets;
+  d["drive_active"] = vdActive;
+  d["drive_dir"] = String(vdActive ? vdDir : 'S');
+  d["drive_remaining_ms"] = remMs;
+  d["drive_id"] = vdId;
+  d["drive_end_reason"] = vdEndReason;
   d["heap"] = ESP.getFreeHeap();
   sendJson(doc);
 }
@@ -551,6 +676,7 @@ void loop() {
   updateSensor();
   updateEnvSensors();
   updateServo();
+  voiceDriveLoop();
   gloveLoop();
 
   wifiKeepAlive();
