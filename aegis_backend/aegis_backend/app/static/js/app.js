@@ -15,6 +15,7 @@
         safety: 'Safety & Alerts',
         device: 'Device Information',
         agent: 'Aegis AI Agent',
+        'report-send': 'Report Send',
     };
 
     const DEFAULT_NODES = [
@@ -94,6 +95,7 @@
         _initControls();
         _initLocationMap();
         _initSessionHistory();
+        _initReportSend();
         _initAgentView();
         _initInteractiveEffects();
         _initAuth();
@@ -181,6 +183,8 @@
         } else if (target === 'agent') {
             _refreshAgentInfo();
             _refreshAgentNodes();
+        } else if (target === 'report-send') {
+            _loadReportSendPreview(false);
         } else if (target === 'overview') {
             setTimeout(_invalidateLocMapSize, 60);
         }
@@ -1886,7 +1890,7 @@
         });
     }
 
-    async function _downloadPdf(url, filename, btn) {
+    async function _downloadPdf(url, filename, btn, statusTargetId = 'session-stat-status-msg', feedbackKind = 'banner') {
         const origHtml = btn ? btn.innerHTML : '';
         if (btn) {
             btn.disabled = true;
@@ -1902,7 +1906,14 @@
                 _exitToAuth('Session expired. Please sign in again.');
                 return;
             }
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            if (!resp.ok) {
+                let msg = `HTTP ${resp.status}`;
+                try {
+                    const errJson = await resp.json();
+                    if (errJson && errJson.detail) msg = errJson.detail;
+                } catch (_) {}
+                throw new Error(msg);
+            }
             const blob = await resp.blob();
             const objUrl = URL.createObjectURL(blob);
             const a = document.createElement('a');
@@ -1912,13 +1923,447 @@
             a.click();
             a.remove();
             setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
-            _setText('session-stat-status-msg', `Downloaded ${filename}`);
+            if (statusTargetId === 'report-send-feedback') {
+                _showReportSendFeedback(`Downloaded ${filename}`, 'ok');
+            } else {
+                _setText(statusTargetId, `Downloaded ${filename}`);
+            }
         } catch (err) {
-            _setText('session-stat-status-msg', `PDF export failed: ${err.message}`);
+            if (statusTargetId === 'report-send-feedback') {
+                _showReportSendFeedback(`PDF export failed: ${err.message}`, 'err');
+            } else {
+                _setText(statusTargetId, `PDF export failed: ${err.message}`);
+            }
         } finally {
             if (btn) {
                 btn.disabled = false;
                 btn.innerHTML = origHtml;
+            }
+        }
+    }
+
+    /* ── Report Send & Analysis View ─────────────────────────── */
+    let _reportPreviewState = null;
+
+    function _initReportSend() {
+        const dateInput = document.getElementById('report-date-picker');
+        const scopeSelect = document.getElementById('report-session-select');
+        const refreshBtn = document.getElementById('btn-report-refresh');
+        const downloadBtn = document.getElementById('btn-report-download-pdf');
+        const sendBtn = document.getElementById('btn-report-send-email');
+        const formEl = document.getElementById('form-report-send');
+
+        if (dateInput && !dateInput.value) {
+            dateInput.value = _todayLocalIso();
+        }
+        if (dateInput) {
+            dateInput.addEventListener('change', () => _loadReportSendPreview(true));
+            _initReportCalendarDropdown(dateInput);
+        }
+        if (scopeSelect) {
+            scopeSelect.addEventListener('change', () => _loadReportSendPreview(false));
+        }
+        if (refreshBtn) {
+            refreshBtn.addEventListener('click', () => _loadReportSendPreview(false));
+        }
+        if (downloadBtn) {
+            downloadBtn.addEventListener('click', () => {
+                if (!_reportPreviewState || !_reportPreviewState.has_data) {
+                    _showReportSendFeedback('No saved report data found in the database for the selected date.', 'err');
+                    return;
+                }
+                const dateVal = dateInput && dateInput.value ? dateInput.value : _todayLocalIso();
+                const suid = scopeSelect ? scopeSelect.value.trim() : '';
+                const fname = `aegis_analysis_report_${dateVal}${suid ? `_${suid}` : ''}.pdf`;
+                _downloadPdf(
+                    API.getAnalysisReportPdfUrl(dateVal, suid || null),
+                    fname,
+                    downloadBtn,
+                    'report-send-feedback'
+                );
+            });
+        }
+        if (sendBtn) {
+            sendBtn.addEventListener('click', () => _sendReportEmail());
+        }
+        if (formEl) {
+            formEl.addEventListener('submit', e => {
+                e.preventDefault();
+                _sendReportEmail();
+            });
+        }
+    }
+
+    function _initReportCalendarDropdown(dateInput) {
+        const calBtn = document.getElementById('btn-report-calendar');
+        const popover = document.getElementById('report-calendar-popover');
+        if (!dateInput || !popover) return;
+
+        let viewYear = null;
+        let viewMonth = null; // 0..11
+
+        const MONTHS = [
+            'January', 'February', 'March', 'April', 'May', 'June',
+            'July', 'August', 'September', 'October', 'November', 'December',
+        ];
+        const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+
+        function parseIso(str) {
+            const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((str || '').trim());
+            if (!m) return null;
+            const y = Number(m[1]), mo = Number(m[2]) - 1, d = Number(m[3]);
+            const dt = new Date(y, mo, d);
+            if (dt.getFullYear() !== y || dt.getMonth() !== mo || dt.getDate() !== d) return null;
+            return { y, mo, d };
+        }
+
+        function toIso(y, mo, d) {
+            return `${y}-${String(mo + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        }
+
+        function syncMonthToSelected() {
+            const parsed = parseIso(dateInput.value) || parseIso(_todayLocalIso());
+            if (parsed) {
+                viewYear = parsed.y;
+                viewMonth = parsed.mo;
+            } else {
+                const now = new Date();
+                viewYear = now.getFullYear();
+                viewMonth = now.getMonth();
+            }
+        }
+
+        function render() {
+            if (viewYear === null || viewMonth === null) syncMonthToSelected();
+            const todayIso = _todayLocalIso();
+            const selIso = dateInput.value || todayIso;
+
+            const firstDow = new Date(viewYear, viewMonth, 1).getDay();
+            const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+            const prevMonthDays = new Date(viewYear, viewMonth, 0).getDate();
+
+            const cells = [];
+            // Leading days from previous month
+            for (let i = firstDow - 1; i >= 0; i--) {
+                const d = prevMonthDays - i;
+                const prevDt = new Date(viewYear, viewMonth - 1, d);
+                const iso = toIso(prevDt.getFullYear(), prevDt.getMonth(), prevDt.getDate());
+                cells.push({ d, iso, other: true });
+            }
+            // Current month days
+            for (let d = 1; d <= daysInMonth; d++) {
+                const iso = toIso(viewYear, viewMonth, d);
+                cells.push({ d, iso, other: false });
+            }
+            // Trailing days to complete 6-row or full-week grid
+            const rem = (7 - (cells.length % 7)) % 7;
+            for (let d = 1; d <= rem; d++) {
+                const nextDt = new Date(viewYear, viewMonth + 1, d);
+                const iso = toIso(nextDt.getFullYear(), nextDt.getMonth(), nextDt.getDate());
+                cells.push({ d, iso, other: true });
+            }
+
+            const dayBtns = cells.map(c => {
+                const cls = [
+                    'rc-day',
+                    c.other ? 'is-other' : '',
+                    c.iso === todayIso ? 'is-today' : '',
+                    c.iso === selIso ? 'is-selected' : '',
+                ].filter(Boolean).join(' ');
+                return `<button type="button" class="${cls}" data-date="${c.iso}">${c.d}</button>`;
+            }).join('');
+
+            popover.innerHTML = `
+                <div class="rc-header">
+                    <button type="button" class="rc-nav-btn" data-rc-nav="-1" aria-label="Previous month">&#x2039;</button>
+                    <span class="rc-month-label font-mono">${MONTHS[viewMonth]} ${viewYear}</span>
+                    <button type="button" class="rc-nav-btn" data-rc-nav="1" aria-label="Next month">&#x203A;</button>
+                </div>
+                <div class="rc-weekdays">${WEEKDAYS.map(w => `<span>${w}</span>`).join('')}</div>
+                <div class="rc-grid">${dayBtns}</div>
+                <div class="rc-footer">
+                    <button type="button" class="rc-today-btn" data-rc-today="1">Today</button>
+                    <span class="font-mono text-xs text-muted">${_esc(selIso)}</span>
+                </div>
+            `;
+        }
+
+        function positionPopover() {
+            popover.classList.remove('is-above', 'is-right');
+            const rect = dateInput.getBoundingClientRect();
+            const popH = popover.offsetHeight || 280;
+            const popW = popover.offsetWidth || 268;
+            const spaceBelow = window.innerHeight - rect.bottom;
+            const spaceAbove = rect.top;
+            if (spaceBelow < popH + 12 && spaceAbove > spaceBelow) {
+                popover.classList.add('is-above');
+            }
+            if (rect.left + popW > window.innerWidth - 12 && rect.right >= popW) {
+                popover.classList.add('is-right');
+            }
+        }
+
+        function openCalendar() {
+            syncMonthToSelected();
+            render();
+            popover.classList.remove('hidden');
+            positionPopover();
+            dateInput.setAttribute('aria-expanded', 'true');
+        }
+
+        function closeCalendar() {
+            popover.classList.add('hidden');
+            dateInput.setAttribute('aria-expanded', 'false');
+        }
+
+        function toggleCalendar(e) {
+            e.stopPropagation();
+            if (popover.classList.contains('hidden')) openCalendar();
+            else closeCalendar();
+        }
+
+        dateInput.addEventListener('click', toggleCalendar);
+        if (calBtn) calBtn.addEventListener('click', toggleCalendar);
+
+        popover.addEventListener('click', e => {
+            e.stopPropagation();
+            const navBtn = e.target.closest('[data-rc-nav]');
+            if (navBtn) {
+                const delta = Number(navBtn.dataset.rcNav || 0);
+                const shifted = new Date(viewYear, viewMonth + delta, 1);
+                viewYear = shifted.getFullYear();
+                viewMonth = shifted.getMonth();
+                render();
+                return;
+            }
+            const todayBtn = e.target.closest('[data-rc-today]');
+            if (todayBtn) {
+                const tIso = _todayLocalIso();
+                const changed = dateInput.value !== tIso;
+                dateInput.value = tIso;
+                closeCalendar();
+                if (changed) dateInput.dispatchEvent(new Event('change'));
+                return;
+            }
+            const dayBtn = e.target.closest('[data-date]');
+            if (dayBtn) {
+                const picked = dayBtn.dataset.date;
+                const changed = dateInput.value !== picked;
+                dateInput.value = picked;
+                closeCalendar();
+                if (changed) dateInput.dispatchEvent(new Event('change'));
+            }
+        });
+
+        document.addEventListener('click', e => {
+            if (!popover.classList.contains('hidden') && !popover.contains(e.target) && e.target !== dateInput && e.target !== calBtn) {
+                closeCalendar();
+            }
+        });
+
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape' && !popover.classList.contains('hidden')) {
+                closeCalendar();
+            }
+        });
+    }
+
+    function _showReportSendFeedback(msg, kind = 'info') {
+        const el = document.getElementById('report-send-feedback');
+        if (!el) return;
+        if (!msg) {
+            el.className = 'report-feedback-banner hidden';
+            el.textContent = '';
+            return;
+        }
+        el.className = `report-feedback-banner ${kind}`;
+        el.textContent = msg;
+    }
+
+    async function _loadReportSendPreview(resetScope = false) {
+        const dateInput = document.getElementById('report-date-picker');
+        const scopeSelect = document.getElementById('report-session-select');
+        const dateVal = dateInput && dateInput.value ? dateInput.value : _todayLocalIso();
+        if (resetScope && scopeSelect) {
+            scopeSelect.value = '';
+        }
+        if (resetScope) {
+            _showReportSendFeedback('', null);
+        }
+        const suid = scopeSelect ? scopeSelect.value.trim() : '';
+        _setBadge('report-data-status-badge', 'badge-warning', 'LOADING DB…');
+        try {
+            const data = await API.getReportPreview(dateVal, suid || null);
+            _reportPreviewState = data;
+            _renderReportSendPreview(data);
+        } catch (err) {
+            _reportPreviewState = null;
+            _setBadge('report-data-status-badge', 'badge-danger', 'DB ERROR');
+            _showReportSendFeedback(`Could not load report for ${dateVal}: ${err.message}`, 'err');
+        }
+    }
+
+    function _renderReportSendPreview(data) {
+        if (!data) return;
+        const emailBadge = document.getElementById('report-email-service-badge');
+        if (emailBadge) {
+            emailBadge.className = `status-badge ${data.email_configured ? 'badge-success' : 'badge-warning'}`;
+            emailBadge.textContent = data.email_configured ? 'RESEND EMAIL READY' : 'EMAIL NOT CONFIGURED';
+        }
+
+        const scopeSelect = document.getElementById('report-session-select');
+        if (scopeSelect) {
+            const curVal = data.selected_session_uid || '';
+            const avail = data.available_sessions || [];
+            const opts = ['<option value="">Full Daily Report (All Sessions)</option>'].concat(
+                avail.map(s => {
+                    const lbl = `Session ${s.session_uid} (${s.started_time} -> ${s.ended_time}, ${s.duration_text})`;
+                    return `<option value="${_esc(s.session_uid)}">${_esc(lbl)}</option>`;
+                })
+            );
+            scopeSelect.innerHTML = opts.join('');
+            scopeSelect.value = avail.some(s => s.session_uid === curVal) ? curVal : '';
+        }
+
+        const hasData = Boolean(data.has_data);
+        _setBadge(
+            'report-data-status-badge',
+            hasData ? 'badge-success' : 'badge-warning',
+            hasData ? 'REPORT READY' : 'NO DATA FOR DATE'
+        );
+        _setText('rs-preview-badge', `${data.device_id || 'ESP32'} • ${data.date}`);
+        _setText('rs-kpi-date', data.date || '--');
+        _setText('rs-kpi-scope-sub', data.scope_label || 'Full Daily Scope');
+        _setText('rs-kpi-cycles', `${data.on_count ?? 0} ON / ${data.off_count ?? 0} OFF`);
+        _setText('rs-kpi-window-sub', `Window: ${data.first_on_local || '--'} -> ${data.last_off_local || '--'}`);
+        _setText('rs-kpi-duration', data.total_duration_text || '00m 00s');
+
+        const an = data.analysis || {};
+        const mt = an.metrics || {};
+        _setText('rs-kpi-samples-sub', `${an.total_samples ?? 0} telemetry samples`);
+        _setText('rs-kpi-safety', `${an.total_alerts ?? 0} Alerts`);
+        _setText('rs-kpi-alerts-sub', `Obstacle Blocks: ${an.blocked_events ?? 0} • E-STOP: ${an.estop_events ?? 0}`);
+
+        const dlBtn = document.getElementById('btn-report-download-pdf');
+        const sendBtn = document.getElementById('btn-report-send-email');
+        if (dlBtn) dlBtn.disabled = !hasData;
+        if (sendBtn) sendBtn.disabled = !hasData;
+
+        const scopeNote = document.getElementById('report-send-scope-note');
+        if (scopeNote) {
+            scopeNote.textContent = hasData
+                ? `Selected: ${data.date} — ${data.scope_label} (${data.total_duration_text})`
+                : `No saved vehicle session report found on ${data.date}. Pick another date.`;
+        }
+
+        if (!hasData) {
+            _setText('rs-metric-dir', '--');
+            _setText('rs-metric-speed', '--');
+            _setText('rs-metric-env', '--');
+            _setText('rs-metric-gas', '--');
+            _setText('rs-metric-dist', '--');
+            _setText('rs-metric-rssi', '--');
+            const fList = document.getElementById('rs-findings-list');
+            if (fList) fList.innerHTML = '<li class="text-xs text-muted">No recorded telemetry sessions exist for this date in SQLite or Supabase.</li>';
+            _setText('rs-conclusion-box', 'Select a date with recorded vehicle activity to preview analysis and send a PDF report.');
+            const barsEl = document.getElementById('rs-dir-bars');
+            if (barsEl) barsEl.innerHTML = '<div class="text-xs text-muted">No vector activity recorded on selected date.</div>';
+            const tbody = document.getElementById('rs-sessions-tbody');
+            if (tbody) tbody.innerHTML = '<tr><td colspan="5" class="text-xs text-muted" style="padding:12px;text-align:center">No sessions found on selected date.</td></tr>';
+            return;
+        }
+
+        _setText('rs-metric-dir', `${an.dominant_direction || '--'} (${an.active_drive_pct ?? 0}% active)`);
+        const spdA = mt.speed_a_avg != null ? `${Math.round(mt.speed_a_avg)}%` : '--';
+        const spdB = mt.speed_b_avg != null ? `${Math.round(mt.speed_b_avg)}%` : '--';
+        _setText('rs-metric-speed', `${spdA} / ${spdB}`);
+        _setText('rs-metric-env', `${mt.temp_c || '--'}  |  ${mt.humidity_pct || '--'}`);
+        _setText('rs-metric-gas', mt.gas_raw || '--');
+        _setText('rs-metric-dist', mt.front_dist_cm || '--');
+        _setText('rs-metric-rssi', `${mt.rssi_dbm || '--'}  |  Haz: ${mt.hazard_score || '--'}`);
+
+        const fList = document.getElementById('rs-findings-list');
+        if (fList) {
+            const findings = an.findings || [];
+            fList.innerHTML = findings.length
+                ? findings.map(f => `<li>${_esc(f)}</li>`).join('')
+                : '<li class="text-xs text-muted">No findings derived.</li>';
+        }
+        _setText('rs-conclusion-box', an.conclusion || '--');
+
+        const barsEl = document.getElementById('rs-dir-bars');
+        if (barsEl) {
+            const entries = Object.entries(an.direction_counts || {}).sort((a, b) => b[1] - a[1]);
+            const maxCnt = entries.length ? Math.max(...entries.map(e => e[1])) : 1;
+            const totCnt = entries.reduce((acc, e) => acc + e[1], 0) || 1;
+            barsEl.innerHTML = entries.length
+                ? entries.map(([dir, cnt]) => {
+                    const barW = Math.max(4, Math.round((cnt / maxCnt) * 100));
+                    const pct = ((cnt / totCnt) * 100).toFixed(1);
+                    return `
+                        <div class="rs-bar-row">
+                            <span class="font-mono text-primary">${_esc(dir)}</span>
+                            <div class="rs-bar-track"><div class="rs-bar-fill" style="width:${barW}%"></div></div>
+                            <span class="font-mono text-muted" style="text-align:right">${cnt} (${pct}%)</span>
+                        </div>
+                    `;
+                }).join('')
+                : '<div class="text-xs text-muted">No direction vector packets recorded yet.</div>';
+        }
+
+        const tbody = document.getElementById('rs-sessions-tbody');
+        if (tbody) {
+            const selectedUid = data.selected_session_uid;
+            const rows = (data.available_sessions || []).filter(s => !selectedUid || s.session_uid === selectedUid);
+            tbody.innerHTML = rows.length
+                ? rows.map(s => `
+                    <tr>
+                        <td class="font-mono text-xs text-cyan">${_esc(s.session_uid)}</td>
+                        <td><span class="status-badge ${s.is_active ? 'badge-success' : 'badge-info'}">${s.is_active ? 'LIVE' : 'ENDED'}</span></td>
+                        <td class="font-mono text-xs">${_esc(s.started_time)} -> ${_esc(s.ended_time)}</td>
+                        <td class="font-mono text-xs text-teal">${_esc(s.duration_text)}</td>
+                        <td class="font-mono text-xs">${s.sample_count ?? 0}</td>
+                    </tr>
+                `).join('')
+                : '<tr><td colspan="5" class="text-xs text-muted" style="padding:12px;text-align:center">No sessions matched.</td></tr>';
+        }
+    }
+
+    async function _sendReportEmail() {
+        const emailInput = document.getElementById('report-recipient-email');
+        const dateInput = document.getElementById('report-date-picker');
+        const scopeSelect = document.getElementById('report-session-select');
+        const sendBtn = document.getElementById('btn-report-send-email');
+
+        const email = emailInput ? emailInput.value.trim() : '';
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            _showReportSendFeedback('Please enter a valid recipient email address before sending.', 'err');
+            emailInput?.focus();
+            return;
+        }
+        if (!_reportPreviewState || !_reportPreviewState.has_data) {
+            _showReportSendFeedback('No saved report data exists for the selected date. Choose a date with recorded sessions.', 'err');
+            return;
+        }
+
+        const dateVal = dateInput && dateInput.value ? dateInput.value : _todayLocalIso();
+        const suid = scopeSelect ? scopeSelect.value.trim() : '';
+        const origHtml = sendBtn ? sendBtn.innerHTML : '';
+        if (sendBtn) {
+            sendBtn.disabled = true;
+            sendBtn.textContent = 'Generating & Sending…';
+        }
+        _showReportSendFeedback(`Generating analysis PDF for ${dateVal} and sending to ${email}…`, 'info');
+        try {
+            const res = await API.sendReportEmail(email, dateVal, suid || null);
+            const kb = res.size_bytes ? ` (${(res.size_bytes / 1024).toFixed(1)} KB)` : '';
+            _showReportSendFeedback(`${res.message || 'Report sent successfully.'}${kb}`, 'ok');
+        } catch (err) {
+            _showReportSendFeedback(`Failed to send report email: ${err.message}`, 'err');
+        } finally {
+            if (sendBtn) {
+                sendBtn.disabled = false;
+                sendBtn.innerHTML = origHtml;
             }
         }
     }
@@ -2283,6 +2728,9 @@
         } else {
             _bootstrapBackend();
             _loadSessionHistory();
+        }
+        if (document.getElementById('view-report-send')?.classList.contains('active')) {
+            _loadReportSendPreview(false);
         }
         Charts.refresh();
         _startDashSceneAnimation();

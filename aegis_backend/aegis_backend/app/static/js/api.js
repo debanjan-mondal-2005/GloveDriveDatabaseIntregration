@@ -244,6 +244,34 @@ const API = (() => {
         return `${_baseUrl}/api/sessions/${encodeURIComponent(sessionUid)}/report.pdf`;
     }
 
+    function getReportPreview(dateStr, sessionUid) {
+        const params = new URLSearchParams();
+        if (dateStr) params.set('date', dateStr);
+        if (sessionUid) params.set('session_uid', sessionUid);
+        const q = params.toString();
+        return fetchJSON(`/api/reports/preview${q ? `?${q}` : ''}`);
+    }
+
+    function getAnalysisReportPdfUrl(dateStr, sessionUid) {
+        const params = new URLSearchParams();
+        if (dateStr) params.set('date', dateStr);
+        if (sessionUid) params.set('session_uid', sessionUid);
+        const q = params.toString();
+        return `${_baseUrl}/api/reports/analysis.pdf${q ? `?${q}` : ''}`;
+    }
+
+    function sendReportEmail(recipientEmail, dateStr, sessionUid) {
+        return fetchJSON('/api/reports/send', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                recipient_email: recipientEmail,
+                date: dateStr || null,
+                session_uid: sessionUid || null,
+            }),
+        });
+    }
+
     function connect() {
         if (_ws && (_ws.readyState === WebSocket.CONNECTING || _ws.readyState === WebSocket.OPEN)) {
             return;
@@ -439,6 +467,9 @@ const API = (() => {
         getSessions,
         getDailyReportPdfUrl,
         getSessionPdfUrl,
+        getReportPreview,
+        getAnalysisReportPdfUrl,
+        sendReportEmail,
         connect,
         disconnect,
         isConnected,

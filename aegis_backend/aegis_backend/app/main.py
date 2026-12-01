@@ -2,7 +2,7 @@
 ESPs  -> ws://<laptop>:8000/ws/<main|glove|cam>      (same JSON protocol as before)
 Browser-> http://localhost:8000  (dashboard)  +  ws://localhost:8000/ws/dashboard
 Data   -> Supabase tables telemetry_logs, safety_alerts, device_nodes, vision_snapshots (batched, retried)."""
-import asyncio, contextlib, hashlib, hmac, html, json, math, os, re, secrets, sqlite3, struct, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
+import asyncio, base64, contextlib, hashlib, hmac, html, json, math, os, re, secrets, sqlite3, struct, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -563,9 +563,37 @@ async def _auth_save_user(u: dict, sync_pg: bool = True):
         conn.commit()
 
 
-def _send_resend_email_sync(to_email: str, name: str, otp: str):
+def _post_resend_email_sync(payload_dict: dict, not_configured_msg: str):
     if not RESEND_API_KEY or not EMAIL_FROM:
-        raise HTTPException(500, "Email OTP service is not configured on the server")
+        raise HTTPException(500, not_configured_msg)
+    payload = json.dumps(payload_dict).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": "AegisRoverCommand/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status >= 400:
+                raise HTTPException(502, "Failed to send email via Resend")
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            err_json = json.loads(e.read().decode("utf-8", errors="replace"))
+            detail = err_json.get("message") or err_json.get("name") or ""
+        except Exception:
+            pass
+        raise HTTPException(502, f"Resend email delivery failed ({e.code}){': ' + detail if detail else ''}")
+    except Exception as e:
+        raise HTTPException(502, f"Could not reach email service: {type(e).__name__}")
+
+
+def _send_resend_email_sync(to_email: str, name: str, otp: str):
     safe_name = html.escape(name or "Operator")
     html_body = f"""
     <div style="font-family:Inter,Segoe UI,Arial,sans-serif;background:#060911;color:#f8fafc;padding:28px;border-radius:12px;max-width:480px;margin:auto;border:1px solid #1e293b;">
@@ -578,36 +606,64 @@ def _send_resend_email_sync(to_email: str, name: str, otp: str):
       <p style="color:#64748b;font-size:12px;margin:0;">If you did not request this code, you can safely ignore this email.</p>
     </div>
     """
-    payload = json.dumps({
-        "from": EMAIL_FROM,
-        "to": [to_email],
-        "subject": f"Your Aegis Rover verification code: {otp}",
-        "html": html_body,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.resend.com/emails",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {RESEND_API_KEY}",
-            "Content-Type": "application/json",
-            "User-Agent": "AegisRoverCommand/1.0",
+    _post_resend_email_sync(
+        {
+            "from": EMAIL_FROM,
+            "to": [to_email],
+            "subject": f"Your Aegis Rover verification code: {otp}",
+            "html": html_body,
         },
-        method="POST",
+        "Email OTP service is not configured on the server",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status >= 400:
-                raise HTTPException(502, "Failed to send verification email")
-    except urllib.error.HTTPError as e:
-        detail = ""
-        try:
-            err_json = json.loads(e.read().decode("utf-8", errors="replace"))
-            detail = err_json.get("message") or err_json.get("name") or ""
-        except Exception:
-            pass
-        raise HTTPException(502, f"Resend email delivery failed ({e.code}){': ' + detail if detail else ''}")
-    except Exception as e:
-        raise HTTPException(502, f"Could not reach email service: {type(e).__name__}")
+
+
+def _send_report_email_sync(to_email: str, pdf_bytes: bytes, filename: str, scoped: dict, analysis: dict):
+    safe_date = html.escape(scoped.get("date") or "--")
+    safe_unit = html.escape(scoped.get("device_id") or UNIT)
+    safe_dur = html.escape(scoped.get("total_duration_text") or "00m 00s")
+    safe_scope = html.escape(analysis.get("scope_label") or "Full Daily Report")
+    safe_conclusion = html.escape(analysis.get("conclusion") or "")
+    findings_html = "".join(
+        f'<li style="margin-bottom:6px;color:#cbd5e1;">{html.escape(f)}</li>'
+        for f in (analysis.get("findings") or [])[:5]
+    )
+    html_body = f"""
+    <div style="font-family:Inter,Segoe UI,Arial,sans-serif;background:#060911;color:#f8fafc;padding:28px;border-radius:12px;max-width:560px;margin:auto;border:1px solid #1e293b;">
+      <div style="color:#00f0ff;font-size:12px;letter-spacing:2px;font-weight:700;margin-bottom:6px;">GLOVE DRIVE // AEGIS ROVER COMMAND</div>
+      <h2 style="margin:0 0 10px 0;font-size:20px;color:#ffffff;">Vehicle Telemetry &amp; Analysis Report</h2>
+      <p style="color:#94a3b8;font-size:13px;line-height:1.6;margin:0 0 16px 0;">
+        Attached is the requested PDF report (<strong style="color:#f8fafc;">{html.escape(filename)}</strong>) generated from recorded vehicle database sessions.
+      </p>
+      <div style="background:#0a0f1d;border:1px solid rgba(0,240,255,0.28);border-radius:10px;padding:14px 16px;margin-bottom:16px;font-size:13px;line-height:1.7;">
+        <div><span style="color:#64748b;">Report Date:</span> <strong style="color:#00f0ff;">{safe_date}</strong></div>
+        <div><span style="color:#64748b;">Report Scope:</span> <strong style="color:#f8fafc;">{safe_scope}</strong></div>
+        <div><span style="color:#64748b;">Vehicle Unit:</span> <span style="color:#e2e8f0;">{safe_unit}</span></div>
+        <div><span style="color:#64748b;">Cycles / Active Time:</span> <span style="color:#10b981;">{scoped.get("on_count", 0)} ON / {scoped.get("off_count", 0)} OFF &bull; {safe_dur}</span></div>
+      </div>
+      <div style="margin-bottom:14px;">
+        <div style="font-size:12px;font-weight:700;color:#00f0ff;letter-spacing:1px;margin-bottom:8px;">KEY ANALYSIS</div>
+        <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.5;">{findings_html}</ul>
+      </div>
+      <p style="font-size:12px;color:#94a3b8;line-height:1.5;border-top:1px solid #1e293b;padding-top:12px;margin:0;">
+        <strong style="color:#e2e8f0;">Conclusion:</strong> {safe_conclusion}
+      </p>
+    </div>
+    """
+    _post_resend_email_sync(
+        {
+            "from": EMAIL_FROM,
+            "to": [to_email],
+            "subject": f"Aegis Rover Report ({safe_date}) - {safe_unit}",
+            "html": html_body,
+            "attachments": [
+                {
+                    "filename": filename,
+                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                }
+            ],
+        },
+        "Email delivery service (Resend) is not configured on the server",
+    )
 
 
 async def _issue_and_send_otp(email: str, name: str, enforce_cooldown: bool = True):
@@ -1394,6 +1450,12 @@ class LoginReq(BaseModel):
 
 class GoogleAuthReq(BaseModel):
     credential: str
+
+
+class SendReportReq(BaseModel):
+    recipient_email: str
+    date: str | None = None
+    session_uid: str | None = None
 
 
 @app.get("/api/auth/config")
@@ -3262,6 +3324,125 @@ class PDFReportBuilder:
             self.y += row_h
         self.y += 10.0
 
+    def draw_text_block(self, paragraphs: list[str], box_fill=None, accent=None):
+        clean_lines: list[tuple[str, bool]] = []
+        for idx, para in enumerate(paragraphs):
+            txt = _pdf_clean(para)
+            words = txt.split(" ")
+            cur = ""
+            first_line = True
+            for w in words:
+                cand = f"{cur} {w}".strip() if cur else w
+                if len(cand) > 92 and cur:
+                    clean_lines.append((cur, first_line))
+                    first_line = False
+                    cur = w
+                else:
+                    cur = cand
+            if cur:
+                clean_lines.append((cur, first_line))
+            if idx < len(paragraphs) - 1:
+                clean_lines.append(("", False))
+        line_h = 12.5
+        need_h = max(24.0, len(clean_lines) * line_h + 14.0)
+        if need_h <= (self.H - self.MT - self.MB - 20):
+            self.ensure_space(need_h + 6)
+        if box_fill is not None and len(clean_lines) * line_h + 14 <= (self.H - self.y - self.MB):
+            bx_h = len(clean_lines) * line_h + 14.0
+            self._rect(self.ML, self.y, self.cw, bx_h, fill=box_fill, stroke=(0.82, 0.87, 0.92), lw=0.6)
+            if accent is not None:
+                self._rect(self.ML, self.y, 3.5, bx_h, fill=accent)
+            self.y += 12.0
+            for ln, _ in clean_lines:
+                if ln:
+                    self._text(self.ML + 10, self.y, ln, size=8.4, color=(0.12, 0.16, 0.23))
+                self.y += line_h
+            self.y += 8.0
+        else:
+            for ln, _ in clean_lines:
+                self.ensure_space(line_h + 4)
+                if ln:
+                    self._text(self.ML + 6, self.y + 9, ln, size=8.4, color=(0.12, 0.16, 0.23))
+                self.y += line_h
+            self.y += 6.0
+
+    def draw_bar_chart(self, title: str, bars: list[tuple[str, float, str, tuple[float, float, float]]], max_val: float | None = None):
+        row_h = 18.0
+        chart_h = 26.0 + max(1, len(bars)) * row_h + 10.0
+        self.ensure_space(chart_h + 8)
+        self._rect(self.ML, self.y, self.cw, chart_h, fill=(0.978, 0.985, 0.994), stroke=(0.84, 0.88, 0.92), lw=0.6)
+        self._text(self.ML + 10, self.y + 15, _pdf_clean(title)[:68], size=8.6, bold=True, color=(0.06, 0.09, 0.17))
+        if not bars:
+            self._text(self.ML + 12, self.y + 34, "No recorded categorical data for this period.", size=8.0, color=(0.45, 0.50, 0.58))
+            self.y += chart_h + 8.0
+            return
+        top_max = max_val if (max_val and max_val > 0) else max((float(b[1]) for b in bars), default=1.0)
+        if top_max <= 0:
+            top_max = 1.0
+        lbl_w = 88.0
+        val_w = 78.0
+        bar_x = self.ML + lbl_w + 10.0
+        bar_max_w = max(60.0, self.cw - lbl_w - val_w - 24.0)
+        cy = self.y + 26.0
+        for label, val, val_text, rgb in bars:
+            frac = max(0.0, min(1.0, float(val) / top_max))
+            self._text(self.ML + 10, cy + 10.5, _pdf_clean(label)[:16], size=7.8, bold=True, mono=True, color=(0.20, 0.26, 0.36))
+            self._rect(bar_x, cy + 2.5, bar_max_w, 10.0, fill=(0.90, 0.93, 0.96))
+            if frac > 0:
+                self._rect(bar_x, cy + 2.5, max(2.5, bar_max_w * frac), 10.0, fill=rgb)
+            self._text(bar_x + bar_max_w + 8.0, cy + 10.5, _pdf_clean(val_text)[:18], size=7.6, mono=True, color=(0.12, 0.16, 0.23))
+            cy += row_h
+        self.y += chart_h + 8.0
+
+    def draw_line_chart(self, title: str, series_list: list[tuple[str, list[tuple[float, float]], tuple[float, float, float]]], x_labels: tuple[str, str, str], y_unit_label: str = "0% - 100% Scale"):
+        chart_h = 152.0
+        self.ensure_space(chart_h + 8)
+        self._rect(self.ML, self.y, self.cw, chart_h, fill=(0.978, 0.985, 0.994), stroke=(0.84, 0.88, 0.92), lw=0.6)
+        self._text(self.ML + 10, self.y + 14, _pdf_clean(title)[:56], size=8.6, bold=True, color=(0.06, 0.09, 0.17))
+        self._text(self.W - self.MR - 115, self.y + 14, _pdf_clean(y_unit_label)[:24], size=7.2, mono=True, color=(0.45, 0.50, 0.58))
+
+        gx = self.ML + 36.0
+        gy_top = self.y + 26.0
+        gw = self.cw - 48.0
+        gh = 84.0
+        gy_bot = gy_top + gh
+
+        self._rect(gx, gy_top, gw, gh, fill=(1.0, 1.0, 1.0), stroke=(0.82, 0.86, 0.91), lw=0.6)
+        for frac, lbl in ((0.0, "0%"), (0.25, "25%"), (0.5, "50%"), (0.75, "75%"), (1.0, "100%")):
+            yy = gy_bot - frac * gh
+            self._line(gx, yy, gx + gw, yy, color=(0.91, 0.93, 0.96), lw=0.5)
+            self._text(self.ML + 8, yy + 3, lbl, size=6.8, mono=True, color=(0.45, 0.50, 0.58))
+
+        has_any = any(len(pts) >= 2 for _, pts, _ in series_list)
+        if not has_any:
+            self._text(gx + 16, gy_top + gh * 0.5 + 3, "Insufficient timestamped telemetry samples (<2 points) to plot trend curves.", size=8.0, color=(0.45, 0.50, 0.58))
+        else:
+            for _, pts, rgb in series_list:
+                if len(pts) < 2:
+                    continue
+                cmds = [f"q 1.25 w {rgb[0]:.3f} {rgb[1]:.3f} {rgb[2]:.3f} RG"]
+                for i, (px_n, py_n) in enumerate(pts):
+                    px = gx + max(0.0, min(1.0, px_n)) * gw
+                    py = gy_bot - max(0.0, min(1.0, py_n)) * gh
+                    op = "m" if i == 0 else "l"
+                    cmds.append(f"{px:.2f} {self._py(py):.2f} {op}")
+                cmds.append("S Q")
+                self._cmd(" ".join(cmds))
+
+        # X-axis timestamps & Legend
+        self._text(gx, gy_bot + 11, _pdf_clean(x_labels[0])[:12], size=6.8, mono=True, color=(0.40, 0.46, 0.55))
+        self._text(gx + gw * 0.44, gy_bot + 11, _pdf_clean(x_labels[1])[:12], size=6.8, mono=True, color=(0.40, 0.46, 0.55))
+        self._text(gx + gw - 42, gy_bot + 11, _pdf_clean(x_labels[2])[:12], size=6.8, mono=True, color=(0.40, 0.46, 0.55))
+
+        lx = gx
+        ly = gy_bot + 24
+        for s_lbl, _, rgb in series_list:
+            self._rect(lx, ly - 6, 8, 5, fill=rgb)
+            self._text(lx + 11, ly - 1, _pdf_clean(s_lbl)[:24], size=7.2, bold=True, color=(0.15, 0.20, 0.28))
+            lx += max(95.0, min(145.0, len(s_lbl) * 4.5 + 24.0))
+
+        self.y += chart_h + 8.0
+
     def build(self) -> bytes:
         total = len(self.pages)
         for idx, page_cmds in enumerate(self.pages, start=1):
@@ -3490,6 +3671,459 @@ def _build_session_pdf(sess: dict) -> bytes:
         mono_rows=True,
     )
     return pdf.build()
+
+
+def _merge_stat_dicts(dicts: list[dict]) -> dict:
+    out = _new_stat()
+    for st in dicts:
+        if not isinstance(st, dict) or not st.get("count"):
+            continue
+        out["count"] += int(st["count"])
+        out["sum"] += float(st.get("sum") or 0.0)
+        mn = st.get("min")
+        mx = st.get("max")
+        if mn is not None:
+            out["min"] = mn if out["min"] is None else min(out["min"], mn)
+        if mx is not None:
+            out["max"] = mx if out["max"] is None else max(out["max"], mx)
+        if st.get("last") is not None:
+            out["last"] = st["last"]
+    return out
+
+
+def _analyze_report_data(daily: dict, session_uid: str | None = None) -> tuple[dict, dict]:
+    all_sessions = daily.get("sessions") or []
+    if session_uid:
+        sessions = [s for s in all_sessions if s.get("session_uid") == session_uid]
+        scope_label = f"Session {session_uid}"
+    else:
+        sessions = all_sessions
+        scope_label = f"Full Daily Report ({len(all_sessions)} Sessions)"
+
+    if not sessions:
+        return {**daily, "sessions": [], "on_count": 0, "off_count": 0, "total_duration_s": 0.0, "total_duration_text": "00m 00s", "first_on_local": "--", "last_off_local": "--", "active_now": False}, {
+            "has_data": False,
+            "scope_label": scope_label,
+            "findings": [],
+            "conclusion": "No recorded telemetry sessions matched the selected date.",
+        }
+
+    # Chronological order oldest -> newest for consistent trends & window calc
+    sessions_chrono = list(reversed(sessions))
+    if session_uid:
+        s0 = sessions_chrono[0]
+        scoped = {
+            **daily,
+            "sessions": sessions,
+            "on_count": 1,
+            "off_count": 0 if s0.get("is_active") else 1,
+            "total_duration_s": s0.get("duration_s", 0.0),
+            "total_duration_text": s0.get("duration_text", "00m 00s"),
+            "first_on_local": s0.get("started_time", "--"),
+            "last_off_local": "ACTIVE NOW" if s0.get("is_active") else s0.get("ended_time", "--"),
+            "active_now": bool(s0.get("is_active")),
+        }
+    else:
+        scoped = daily
+
+    summaries = [s.get("summary") or {} for s in sessions_chrono]
+    m_speed_a = _merge_stat_dicts([sm.get("speed_a") for sm in summaries])
+    m_speed_b = _merge_stat_dicts([sm.get("speed_b") for sm in summaries])
+    m_servo = _merge_stat_dicts([sm.get("servo_angle") for sm in summaries])
+    m_dist = _merge_stat_dicts([sm.get("front_dist_cm") for sm in summaries])
+    m_temp = _merge_stat_dicts([sm.get("temp_c") for sm in summaries])
+    m_hum = _merge_stat_dicts([sm.get("humidity_pct") for sm in summaries])
+    m_gas = _merge_stat_dicts([sm.get("gas_raw") for sm in summaries])
+    m_rssi = _merge_stat_dicts([sm.get("rssi_dbm") for sm in summaries])
+    m_haz = _merge_stat_dicts([sm.get("hazard_score") for sm in summaries])
+
+    total_samples = sum(int(sm.get("sample_count") or 0) for sm in summaries)
+    blocked_total = sum(int(sm.get("blocked_events") or 0) for sm in summaries)
+    estop_total = sum(int(sm.get("estop_events") or 0) for sm in summaries)
+    glove_hits = sum(int(sm.get("glove_link_hits") or 0) for sm in summaries)
+
+    dir_counts: dict[str, int] = {}
+    gas_state_counts: dict[str, int] = {}
+    all_alerts: list[dict] = []
+    merged_samples: list[dict] = []
+    for s in sessions_chrono:
+        sm = s.get("summary") or {}
+        for k, v in (sm.get("directions") or {}).items():
+            dir_counts[k] = dir_counts.get(k, 0) + int(v or 0)
+        for k, v in (sm.get("gas_states") or {}).items():
+            gas_state_counts[k] = gas_state_counts.get(k, 0) + int(v or 0)
+        for a in (sm.get("alerts") or []):
+            all_alerts.append(a)
+        for sp in (s.get("samples") or []):
+            merged_samples.append(sp)
+
+    merged_samples.sort(key=lambda sp: float(sp.get("t") or 0.0))
+    all_alerts.sort(key=lambda a: float(a.get("t") or 0.0))
+
+    sev_counts = {"CRITICAL": 0, "ELEVATED": 0, "INFO": 0}
+    for a in all_alerts:
+        sv = str(a.get("severity") or "INFO").upper()
+        sev_counts[sv] = sev_counts.get(sv, 0) + 1
+
+    dir_total = sum(dir_counts.values())
+    active_moves = sum(cnt for d, cnt in dir_counts.items() if d not in ("STOP", "IDLE", "NONE", "UNKNOWN"))
+    active_pct = round((active_moves / dir_total) * 100.0, 1) if dir_total else 0.0
+    dominant_dir = max(dir_counts.items(), key=lambda kv: kv[1])[0] if dir_counts else "N/A"
+
+    avg_a = _stat_avg(m_speed_a, 1)
+    avg_b = _stat_avg(m_speed_b, 1)
+    avg_temp = _stat_avg(m_temp, 1)
+    avg_hum = _stat_avg(m_hum, 1)
+    avg_gas = _stat_avg(m_gas, 0)
+    avg_dist = _stat_avg(m_dist, 1)
+    avg_rssi = _stat_avg(m_rssi, 0)
+    avg_haz = _stat_avg(m_haz, 1)
+
+    # Derive real engineering findings strictly from recorded data
+    findings = []
+    findings.append(
+        f"Power & Uptime: {scoped['on_count']} ON cycle(s) logged on {scoped['date']} for a total active time of "
+        f"{scoped['total_duration_text']} ({total_samples} telemetry sample packets recorded)."
+    )
+    if dir_total > 0:
+        findings.append(
+            f"Motion Profile: Active driving vectors accounted for {active_pct}% of {dir_total} packets; "
+            f"most frequent vector was {dominant_dir} ({dir_counts.get(dominant_dir, 0)} packets). "
+            f"Average motor power limits were A={avg_a if avg_a is not None else '--'}%, B={avg_b if avg_b is not None else '--'}%."
+        )
+    if m_temp["count"] or m_gas["count"]:
+        gas_peak = int(round(m_gas["max"])) if m_gas.get("max") is not None else "--"
+        danger_n = gas_state_counts.get("DANGER", 0)
+        warn_n = gas_state_counts.get("Warning", 0)
+        findings.append(
+            f"Environment & Air Quality: Temp averaged {avg_temp if avg_temp is not None else '--'} deg C "
+            f"(max {m_temp['max']:.1f} deg C), humidity {avg_hum if avg_hum is not None else '--'}%. "
+            f"MQ Gas peaked at {gas_peak} ADC (Warning={warn_n}, DANGER={danger_n} packets)."
+            if m_temp["count"]
+            else f"Air Quality: MQ Gas averaged {int(avg_gas) if avg_gas is not None else '--'} ADC "
+                 f"(peak {gas_peak} ADC; Warning={warn_n}, DANGER={danger_n} packets)."
+        )
+    dist_txt = f"{int(round(m_dist['min']))} cm (avg {avg_dist} cm)" if m_dist["count"] else "not recorded"
+    findings.append(
+        f"Safety & Obstacles: Ultrasonic minimum clearance was {dist_txt}; "
+        f"collision interlock blocked forward motion {blocked_total} time(s), E-STOP engaged {estop_total} time(s), "
+        f"total alerts={len(all_alerts)} (CRITICAL={sev_counts['CRITICAL']}, ELEVATED={sev_counts['ELEVATED']})."
+    )
+    if m_rssi["count"]:
+        rssi_q = "Strong" if avg_rssi >= -65 else ("Moderate" if avg_rssi >= -76 else "Weak")
+        findings.append(
+            f"RF Link & Control: Wi-Fi signal averaged {int(round(avg_rssi))} dBm ({rssi_q}, min {int(round(m_rssi['min']))} dBm); "
+            f"ESP-NOW glove link was active during {glove_hits}/{max(1, total_samples)} sampled ticks."
+        )
+
+    # Concise factual conclusion
+    if sev_counts["CRITICAL"] > 0 or gas_state_counts.get("DANGER", 0) > 0:
+        posture = "Attention Required (critical hazard or E-STOP alert recorded)"
+    elif blocked_total > 0 or sev_counts["ELEVATED"] > 0:
+        posture = "Nominal with Safety Interlocks Triggered (obstacle/caution events handled)"
+    else:
+        posture = "Clean & Safe Operation (no critical hazards recorded)"
+
+    peak_haz = int(round(m_haz["max"])) if m_haz.get("max") is not None else 0
+    conclusion = (
+        f"Overall status for {scoped['date']} ({scope_label}): {posture}. "
+        f"Total runtime was {scoped['total_duration_text']} across {scoped['on_count']} session(s) with peak hazard score {peak_haz}/100."
+    )
+
+    # Build chart-ready normalized time-series & bars from real samples
+    trend_samples = merged_samples
+    if len(trend_samples) > 60:
+        step = len(trend_samples) / 60
+        trend_samples = [trend_samples[int(i * step)] for i in range(59)] + [trend_samples[-1]]
+
+    return scoped, {
+        "has_data": True,
+        "scope_label": scope_label,
+        "session_uid": session_uid,
+        "total_samples": total_samples,
+        "blocked_events": blocked_total,
+        "estop_events": estop_total,
+        "glove_link_hits": glove_hits,
+        "total_alerts": len(all_alerts),
+        "severity_counts": sev_counts,
+        "direction_counts": dir_counts,
+        "active_drive_pct": active_pct,
+        "dominant_direction": dominant_dir,
+        "gas_state_counts": gas_state_counts,
+        "metrics": {
+            "speed_a_avg": avg_a,
+            "speed_b_avg": avg_b,
+            "temp_c": _fmt_stat_triplet(m_temp, "C", 1),
+            "humidity_pct": _fmt_stat_triplet(m_hum, "%", 1),
+            "gas_raw": _fmt_stat_triplet(m_gas, "ADC", 0),
+            "front_dist_cm": _fmt_stat_triplet(m_dist, "cm", 0),
+            "rssi_dbm": _fmt_stat_triplet(m_rssi, "dBm", 0),
+            "hazard_score": _fmt_stat_triplet(m_haz, "/100", 0),
+            "hazard_avg": avg_haz,
+            "gas_peak": int(round(m_gas["max"])) if m_gas.get("max") is not None else None,
+            "dist_min": int(round(m_dist["min"])) if m_dist.get("min") is not None else None,
+        },
+        "findings": findings,
+        "conclusion": conclusion,
+        "alerts": all_alerts,
+        "trend_samples": trend_samples,
+        "sessions_chrono": sessions_chrono,
+    }
+
+
+def _build_analysis_report_pdf(scoped: dict, analysis: dict) -> bytes:
+    date_str = scoped["date"]
+    pdf = PDFReportBuilder(
+        "AEGIS ROVER COMMAND - TELEMETRY & ANALYSIS REPORT",
+        f"Date: {date_str} | {analysis['scope_label']}",
+    )
+    pdf.draw_banner(
+        "AEGIS ROVER - TELEMETRY & ANALYSIS REPORT",
+        f"{analysis['scope_label']}  |  Unit: {scoped['device_id']}",
+        [f"Unit: {scoped['device_id']}", f"Date: {date_str}", f"Generated: {_fmt_time_local(time.time())}"],
+    )
+    m = analysis["metrics"]
+    pdf.draw_kpi_row([
+        ("CAR ON / OFF CYCLES", f"{scoped['on_count']} ON / {scoped['off_count']} OFF", "Selected DB scope"),
+        ("TOTAL ACTIVE TIME", scoped["total_duration_text"], f"{analysis['total_samples']} telemetry pts"),
+        ("AVG MOTOR / DRIVE", f"{int(round(m['speed_a_avg'] or 0))}% / {int(round(m['speed_b_avg'] or 0))}%", f"Active drive: {analysis['active_drive_pct']}%"),
+        ("SAFETY / PEAK HAZ", f"{analysis['total_alerts']} Alerts", f"Blocks: {analysis['blocked_events']} | Peak Haz: {m['hazard_score']}"),
+    ])
+
+    # 1. Visualizations derived strictly from recorded DB data
+    pdf.draw_section("Telemetry Analysis & Data Visualizations")
+    dir_counts = analysis["direction_counts"]
+    dir_total = max(1, sum(dir_counts.values()))
+    dir_palette = {
+        "FORWARD": (0.024, 0.714, 0.831),
+        "BACKWARD": (0.937, 0.267, 0.267),
+        "LEFT": (0.231, 0.510, 0.965),
+        "RIGHT": (0.545, 0.361, 0.965),
+        "STOP": (0.392, 0.455, 0.545),
+        "IDLE": (0.392, 0.455, 0.545),
+    }
+    dir_bars = [
+        (lbl, float(cnt), f"{cnt} ({(cnt / dir_total) * 100:.1f}%)", dir_palette.get(lbl, (0.063, 0.725, 0.506)))
+        for lbl, cnt in sorted(dir_counts.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    pdf.draw_bar_chart("Drive Vector Distribution (Recorded Direction Packets)", dir_bars, max_val=float(max((b[1] for b in dir_bars), default=1.0)))
+
+    sess_chrono = analysis.get("sessions_chrono") or []
+    if len(sess_chrono) >= 2:
+        dur_bars = [
+            (
+                f"#{idx} {s['started_time'][:8]}",
+                float(s.get("duration_s") or 0.0),
+                f"{s.get('duration_text', '0s')} ({(s.get('summary') or {}).get('sample_count', 0)} pts)",
+                (0.063, 0.725, 0.506) if s.get("is_active") else (0.024, 0.714, 0.831),
+            )
+            for idx, s in enumerate(sess_chrono[:10], start=1)
+        ]
+        pdf.draw_bar_chart("Session Duration Comparison Across Power Cycles", dur_bars)
+
+    t_samples = analysis.get("trend_samples") or []
+    if len(t_samples) >= 2:
+        t0 = float(t_samples[0].get("t") or 0.0)
+        t1 = float(t_samples[-1].get("t") or t0)
+        span = max(1e-3, t1 - t0)
+        spd_pts, haz_pts, gas_pts, dst_pts = [], [], [], []
+        for idx, sp in enumerate(t_samples):
+            xn = ((float(sp.get("t") or t0) - t0) / span) if t1 > t0 else (idx / max(1, len(t_samples) - 1))
+            spd_avg = ((float(sp.get("speed_a") or 0) + float(sp.get("speed_b") or 0)) / 2.0) / 100.0
+            haz_n = float(sp.get("hazard") or 0) / 100.0
+            gas_n = float(sp.get("gas_raw") or 0) / 4095.0
+            d_raw = sp.get("dist_cm")
+            dst_n = (min(float(d_raw), 200.0) / 200.0) if (d_raw is not None and float(d_raw) < 999) else 1.0
+            spd_pts.append((xn, spd_avg))
+            haz_pts.append((xn, haz_n))
+            gas_pts.append((xn, gas_n))
+            dst_pts.append((xn, dst_n))
+        mid_t = _fmt_time_local(t_samples[len(t_samples) // 2].get("t"))
+        x_lbls = (_fmt_time_local(t0), mid_t, _fmt_time_local(t1))
+        pdf.draw_line_chart(
+            f"Recorded Telemetry Trend ({len(t_samples)} Sampled Points)",
+            [
+                ("Motor Avg (%)", spd_pts, (0.024, 0.714, 0.831)),
+                ("Hazard (/100)", haz_pts, (0.937, 0.267, 0.267)),
+                ("Gas (ADC/4095)", gas_pts, (0.961, 0.620, 0.043)),
+                ("Sonar (cm/200)", dst_pts, (0.063, 0.725, 0.506)),
+            ],
+            x_lbls,
+        )
+    else:
+        pdf.draw_line_chart("Recorded Telemetry Trend", [], ("--", "--", "--"))
+
+    # 2. Analytical Aggregates & Insights
+    pdf.draw_section("Aggregated Sensor & Operational Metrics")
+    pdf.draw_kv_grid([
+        ("Operational Window", f"{scoped['first_on_local']} -> {scoped['last_off_local']}"),
+        ("Dominant Direction", f"{analysis['dominant_direction']} ({analysis['active_drive_pct']}% moving)"),
+        ("Temperature (DHT11)", m["temp_c"]),
+        ("Humidity (DHT11)", m["humidity_pct"]),
+        ("MQ Gas ADC", m["gas_raw"]),
+        ("Ultrasonic Clearance", m["front_dist_cm"]),
+        ("Wi-Fi Signal RSSI", m["rssi_dbm"]),
+        ("Hazard Score", m["hazard_score"]),
+        ("Safety Events", f"Blocked: {analysis['blocked_events']} | E-STOP: {analysis['estop_events']}"),
+        ("Alert Severity", f"CRIT={analysis['severity_counts']['CRITICAL']} ELEV={analysis['severity_counts']['ELEVATED']} INFO={analysis['severity_counts']['INFO']}"),
+    ], cols=2)
+
+    pdf.draw_section("Detailed Findings & Conclusion")
+    pdf.draw_text_block(
+        [f"* {f}" for f in analysis["findings"]] + [f"CONCLUSION: {analysis['conclusion']}"],
+        box_fill=(0.969, 0.980, 0.988),
+        accent=(0.024, 0.714, 0.831),
+    )
+
+    # 3. Existing Database Report Data (Sessions, Alerts, Telemetry Samples)
+    pdf.draw_section(f"Existing Session Timeline Data ({len(sess_chrono)} Session(s))")
+    overview_rows = []
+    for idx, s in enumerate(sess_chrono, start=1):
+        sm = s.get("summary") or {}
+        sp_a = _stat_avg(sm.get("speed_a"), 0)
+        sp_b = _stat_avg(sm.get("speed_b"), 0)
+        srv = sm.get("servo_angle") or {}
+        dst = sm.get("front_dist_cm") or {}
+        gas = sm.get("gas_raw") or {}
+        overview_rows.append([
+            str(idx),
+            "LIVE" if s["is_active"] else "DONE",
+            s["started_time"],
+            s["ended_time"],
+            s["duration_text"],
+            f"{int(sp_a) if sp_a is not None else 0}/{int(sp_b) if sp_b is not None else 0}%",
+            f"{int(srv['min'])}-{int(srv['max'])}d" if srv.get("count") else "--",
+            f"{int(dst['min'])}cm" if dst.get("count") else "--",
+            f"{int(gas['max'])}" if gas.get("count") else "--",
+        ])
+    pdf.draw_table(
+        ["#", "Stat", "Car ON", "Car OFF", "Duration", "Avg Spd", "Servo", "MinDist", "MaxGas"],
+        overview_rows,
+        [24, 38, 60, 60, 66, 62, 66, 66, 81],
+        mono_rows=True,
+    )
+
+    for idx, s in enumerate(sess_chrono, start=1):
+        pdf.draw_section(f"Session #{idx} ({s['session_uid']}) - {s['started_local']} to {s['ended_local']}")
+        pdf.draw_kv_grid(_session_kv_pairs(s), cols=2)
+        s_alerts = (s.get("summary") or {}).get("alerts") or []
+        if s_alerts:
+            pdf.draw_table(
+                ["Time", "Severity", "Source", "Alert Message"],
+                [[_fmt_time_local(a.get("t")), a.get("severity", ""), a.get("source", ""), a.get("message", "")] for a in s_alerts[:15]],
+                [65, 65, 65, 328],
+            )
+        sample_rows = _sample_rows_for_pdf(s.get("samples") or [], max_rows=35)
+        if sample_rows:
+            pdf.draw_table(
+                ["Time", "Dir", "Spd A/B", "Srv", "Dist/Stop", "Temp", "Hum", "Gas", "RSSI", "Haz"],
+                sample_rows,
+                [56, 54, 58, 42, 70, 48, 42, 52, 50, 51],
+                mono_rows=True,
+            )
+
+    return pdf.build()
+
+
+@app.get("/api/reports/preview")
+async def api_report_preview(
+    date: str | None = Query(default=None),
+    session_uid: str | None = Query(default=None),
+    _auth: dict = Depends(require_auth),
+):
+    daily = await _get_daily_sessions_payload(date, include_samples=True)
+    suid = (session_uid or "").strip() or None
+    scoped, analysis = _analyze_report_data(daily, session_uid=suid)
+    compact_sessions = [
+        {
+            "session_uid": s["session_uid"],
+            "started_local": s["started_local"],
+            "ended_local": s["ended_local"],
+            "started_time": s["started_time"],
+            "ended_time": s["ended_time"],
+            "duration_s": s["duration_s"],
+            "duration_text": s["duration_text"],
+            "is_active": s["is_active"],
+            "sample_count": (s.get("summary") or {}).get("sample_count", 0),
+        }
+        for s in daily.get("sessions", [])
+    ]
+    return {
+        "date": daily["date"],
+        "device_id": daily["device_id"],
+        "has_data": analysis["has_data"],
+        "selected_session_uid": suid,
+        "scope_label": analysis["scope_label"],
+        "on_count": scoped["on_count"],
+        "off_count": scoped["off_count"],
+        "total_duration_s": scoped["total_duration_s"],
+        "total_duration_text": scoped["total_duration_text"],
+        "first_on_local": scoped["first_on_local"],
+        "last_off_local": scoped["last_off_local"],
+        "active_now": scoped["active_now"],
+        "available_sessions": compact_sessions,
+        "analysis": {
+            "total_samples": analysis.get("total_samples", 0),
+            "blocked_events": analysis.get("blocked_events", 0),
+            "estop_events": analysis.get("estop_events", 0),
+            "total_alerts": analysis.get("total_alerts", 0),
+            "severity_counts": analysis.get("severity_counts", {}),
+            "direction_counts": analysis.get("direction_counts", {}),
+            "active_drive_pct": analysis.get("active_drive_pct", 0.0),
+            "dominant_direction": analysis.get("dominant_direction", "--"),
+            "metrics": analysis.get("metrics", {}),
+            "findings": analysis.get("findings", []),
+            "conclusion": analysis.get("conclusion", ""),
+        },
+        "email_configured": bool(RESEND_API_KEY and EMAIL_FROM),
+    }
+
+
+@app.get("/api/reports/analysis.pdf")
+async def api_report_analysis_pdf(
+    date: str | None = Query(default=None),
+    session_uid: str | None = Query(default=None),
+    _auth: dict = Depends(require_auth),
+):
+    daily = await _get_daily_sessions_payload(date, include_samples=True)
+    suid = (session_uid or "").strip() or None
+    scoped, analysis = _analyze_report_data(daily, session_uid=suid)
+    if not analysis.get("has_data"):
+        raise HTTPException(404, f"No saved report data found in database for {daily['date']}")
+    pdf_bytes = _build_analysis_report_pdf(scoped, analysis)
+    suffix = f"_{suid}" if suid else ""
+    fname = f"aegis_analysis_report_{daily['date']}{suffix}.pdf"
+    return Response(
+        pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"', "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/reports/send")
+async def api_report_send(req: SendReportReq, _auth: dict = Depends(require_auth)):
+    to_email = _norm_email(req.recipient_email)
+    if not _EMAIL_RE.match(to_email):
+        raise HTTPException(400, "Please enter a valid recipient email address")
+    daily = await _get_daily_sessions_payload(req.date, include_samples=True)
+    suid = (req.session_uid or "").strip() or None
+    scoped, analysis = _analyze_report_data(daily, session_uid=suid)
+    if not analysis.get("has_data"):
+        raise HTTPException(404, f"No saved report data found in database for {daily['date']}")
+    pdf_bytes = _build_analysis_report_pdf(scoped, analysis)
+    suffix = f"_{suid}" if suid else ""
+    fname = f"aegis_analysis_report_{daily['date']}{suffix}.pdf"
+    await asyncio.to_thread(_send_report_email_sync, to_email, pdf_bytes, fname, scoped, analysis)
+    return {
+        "sent": True,
+        "recipient": to_email,
+        "date": daily["date"],
+        "session_uid": suid,
+        "filename": fname,
+        "size_bytes": len(pdf_bytes),
+        "sessions_count": len(scoped["sessions"]),
+        "message": f"Report PDF ({fname}) sent to {to_email}",
+    }
 
 
 @app.get("/api/sessions")
