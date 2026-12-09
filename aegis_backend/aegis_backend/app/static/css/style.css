@@ -647,7 +647,7 @@ html.session-boot-dash #app-shell.hidden { display: flex !important; }
 
 .overview-hero-location-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(300px, 390px);
+    grid-template-columns: minmax(0, 1fr);
     gap: 20px;
     margin-bottom: 28px;
     align-items: stretch;
@@ -1302,7 +1302,7 @@ html.session-boot-dash #app-shell.hidden { display: flex !important; }
 
 .overview-controls-cam-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(290px, 380px);
+    grid-template-columns: minmax(0, 1fr);
     gap: 20px;
     margin-bottom: 28px;
     align-items: stretch;
@@ -1536,6 +1536,27 @@ html.session-boot-dash #app-shell.hidden { display: flex !important; }
     padding: 16px 18px;
 }
 
+.sensors-grid > .camera-feed-card {
+    grid-column: span 2;
+    width: 380px;
+    max-width: 100%;
+    justify-self: start;
+    margin-bottom: 0;
+    align-self: start;
+}
+
+@media (max-width: 640px) {
+    .sensors-grid > .camera-feed-card {
+        grid-column: span 1;
+        width: 100%;
+    }
+}
+
+.sensors-grid > .sensor-card:nth-child(5),
+.sensors-grid > .sensor-card:nth-child(6) {
+    align-self: start;
+}
+
 .camera-feed-card .card-header {
     margin-bottom: 12px;
     padding-bottom: 10px;
@@ -1669,6 +1690,7 @@ html.session-boot-dash #app-shell.hidden { display: flex !important; }
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 20px;
+    margin-bottom: 28px;
 }
 
 .sensor-card {

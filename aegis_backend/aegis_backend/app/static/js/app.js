@@ -1206,6 +1206,7 @@
     }
 
     function _renderLocation(loc, mainConnected) {
+        if (!document.getElementById('location-map-viewport')) return;
         const dot = document.getElementById('loc-live-dot');
         const badge = document.getElementById('loc-status-badge');
         const overlay = document.getElementById('location-overlay-state');
