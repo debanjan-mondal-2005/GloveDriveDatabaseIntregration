@@ -193,8 +193,26 @@
     function _initMobileSidebar() {
         const toggleBtn = document.getElementById('mobile-sidebar-toggle');
         const backdrop = document.getElementById('sidebar-backdrop');
+        const desktopToggle = document.getElementById('desktop-sidebar-toggle');
+        const appShell = document.getElementById('app-shell');
         if (toggleBtn) toggleBtn.addEventListener('click', _openMobileSidebar);
         if (backdrop) backdrop.addEventListener('click', _closeMobileSidebar);
+        const motorsBox = document.querySelector('.overview-left-motors');
+        const sensorsGrid = document.querySelector('.overview-main-split .sensors-grid');
+        const motorCards = motorsBox ? Array.from(motorsBox.children) : [];
+        if (desktopToggle && appShell) {
+            desktopToggle.addEventListener('click', () => {
+                const collapsed = appShell.classList.toggle('sidebar-collapsed');
+                if (motorsBox && sensorsGrid && motorCards.length) {
+                    const targetParent = collapsed ? sensorsGrid : motorsBox;
+                    motorCards.forEach(card => targetParent.appendChild(card));
+                }
+                desktopToggle.setAttribute('aria-expanded', String(!collapsed));
+                desktopToggle.title = collapsed ? 'Show sidebar' : 'Hide sidebar';
+                desktopToggle.setAttribute('aria-label', collapsed ? 'Show sidebar' : 'Hide sidebar');
+                setTimeout(() => window.dispatchEvent(new Event('resize')), 60);
+            });
+        }
     }
 
     function _openMobileSidebar() {
